@@ -1,6 +1,9 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   poweredByHeader: false,
+  experimental: {
+    proxyTimeout: 120000,
+  },
   async headers() {
     return [
       {

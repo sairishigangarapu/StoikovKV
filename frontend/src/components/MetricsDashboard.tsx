@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
-import { Activity, Database, Zap, Cpu, HardDrive } from 'lucide-react';
+import { Activity, HardDrive } from 'lucide-react';
 
 interface Telemetry {
   fp16_bytes?: number;
@@ -18,6 +18,8 @@ interface Telemetry {
   active_atoms?: number;
   s_budget?: number;
   keep_ratio?: number;
+  tokens_per_sec?: number;
+  ms_per_token?: number;
   per_tier_token_counts?: {
     local_window_fp16?: number;
     retrieval_fp16?: number;
@@ -33,7 +35,6 @@ interface MetricsDashboardProps {
 
 export function MetricsDashboard({ sessionId }: MetricsDashboardProps) {
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
-  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     let isMounted = true;
@@ -57,10 +58,10 @@ export function MetricsDashboard({ sessionId }: MetricsDashboardProps) {
   }, [sessionId]);
 
   const memPct = (telemetry?.memory_ratio_vs_fp16 ?? 0.181) * 100;
-  const dictPct = ((telemetry?.memory_ratio_incl_dictionary ?? 0.184) - (telemetry?.memory_ratio_vs_fp16 ?? 0.181)) * 100;
-  const fp16MB = ((telemetry?.fp16_bytes ?? 0) / 1024 / 1024);
-  const compMB = ((telemetry?.compressed_bytes ?? 0) / 1024 / 1024);
-  const compressionRatio = memPct > 0 ? (100 / memPct) : 5.5;
+  const dictPct = Math.max(0, ((telemetry?.memory_ratio_incl_dictionary ?? 0.184) - (telemetry?.memory_ratio_vs_fp16 ?? 0.181)) * 100);
+  const fp16MB = (telemetry?.fp16_bytes ?? 0) / 1024 / 1024;
+  const compMB = (telemetry?.compressed_bytes ?? 0) / 1024 / 1024;
+  const compressionRatio = memPct > 0 ? 100 / memPct : 5.5;
   const seqLen = telemetry?.seq_length ?? 0;
 
   const tierData = [
@@ -76,13 +77,19 @@ export function MetricsDashboard({ sessionId }: MetricsDashboardProps) {
       {/* Title */}
       <div className="flex items-center justify-between border-b border-border/60 pb-3">
         <div className="flex items-center gap-2">
-          <Activity className="w-5 h-5 text-primary" />
+          <Activity className="w-5 h-5 text-primary" aria-hidden="true" />
           <h3 className="font-semibold text-sm text-white">Live Compression Telemetry</h3>
         </div>
-        <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold ${
-          seqLen > 0 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-700/50 text-gray-400'
-        }`}>
-          {seqLen > 0 ? `${seqLen.toLocaleString()} Tokens Live` : 'Standby · Ready'}
+        <span
+          className={`text-[10px] min-h-5 inline-flex items-center px-2 py-0.5 rounded-full font-mono font-semibold ${
+            seqLen > 0 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-700/50 text-gray-400'
+          }`}
+        >
+          {telemetry?.tokens_per_sec
+            ? `${telemetry.tokens_per_sec.toFixed(1)} tok/s · ${seqLen.toLocaleString()} tok`
+            : seqLen > 0
+              ? `${seqLen.toLocaleString()} Tokens Live`
+              : 'Standby · Ready'}
         </span>
       </div>
 
@@ -90,7 +97,7 @@ export function MetricsDashboard({ sessionId }: MetricsDashboardProps) {
       <div className="space-y-1.5 bg-bg/60 border border-border/70 rounded-lg p-3">
         <div className="flex justify-between items-baseline text-xs">
           <span className="text-gray-300 font-medium flex items-center gap-1.5">
-            <HardDrive className="w-3.5 h-3.5 text-sky-400" /> KV Memory vs FP16
+            <HardDrive className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" /> KV Memory vs FP16
           </span>
           <div className="flex items-baseline gap-1">
             <span className="font-mono text-base font-bold text-white">{memPct.toFixed(1)}%</span>

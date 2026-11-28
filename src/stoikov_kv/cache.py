@@ -536,6 +536,11 @@ def load_or_create_artifacts(
                 "rope_theta": rope_theta,
             }
 
+    if str(getattr(model.config, "model_type", "")).lower() == "inkling2_loop":
+        from .inkling_engine import build_or_load_inkling_artifacts
+
+        return build_or_load_inkling_artifacts(model=model, tokenizer=tokenizer)
+
     return create_mock_artifacts(model=model, tokenizer=tokenizer, save_path=None)
 
 
@@ -2962,11 +2967,11 @@ class StoikovKVCache(DynamicCache):
         layer0_stride_due = (
             layer_idx == 0
             and self.controller.enable_hmm_decay
-            and ((new_seq_len & 15) == 0 or (cur_w + 1) >= cap)
+            and (((start_pos // 16) != (new_seq_len // 16)) or (cur_w + q_len) >= cap)
         )
         defer_slab_score = (
-            q_len == 1
-            and cur_w + 1 <= cap
+            q_len <= 16
+            and cur_w + q_len <= cap
             and self.policy_mode != "snapkv"
             and self.controller_fn is None
             and (not layer0_stride_due)
@@ -3000,8 +3005,8 @@ class StoikovKVCache(DynamicCache):
                 if st.role == ROLE_PEAKED_H2O and st.h2o_scores is not None:
                     st.h2o_scores = st.h2o_scores * decay_factor
 
-        # 2. Fast in-place slab path for single-token decode (zero torch.cat, batched tier flush)
-        if q_len == 1 and cur_w + 1 <= cap:
+        # 2. Fast in-place slab path for 1-token decode & short speculative verify (zero torch.cat)
+        if q_len <= 16 and cur_w + q_len <= cap:
             self._ensure_local_slab(layer_idx, bsz, n_kv, d_head, key_states.dtype, key_states.device)
             bk = self._local_buf_k[layer_idx]
             bv = self._local_buf_v[layer_idx]
@@ -3010,14 +3015,14 @@ class StoikovKVCache(DynamicCache):
             if decay_factor < 1.0 and cur_w > 0:
                 self._materialize_pending_slab_scores(layer_idx)
                 bsc[:, :, :cur_w].mul_(decay_factor)
-            bk[:, :, cur_w : cur_w + 1, :].copy_(key_states)
-            bv[:, :, cur_w : cur_w + 1, :].copy_(value_states)
+            bk[:, :, cur_w : cur_w + q_len, :].copy_(key_states)
+            bv[:, :, cur_w : cur_w + q_len, :].copy_(value_states)
             if new_scores is not None:
                 if self._slab_scored_len[layer_idx] < cur_w:
                     self._materialize_pending_slab_scores(layer_idx)
-                bsc[:, :, cur_w : cur_w + 1].copy_(new_scores)
-                self._slab_scored_len[layer_idx] = cur_w + 1
-            if self._slab_next_pos[layer_idx] == start_pos:
+                bsc[:, :, cur_w : cur_w + q_len].copy_(new_scores)
+                self._slab_scored_len[layer_idx] = cur_w + q_len
+            if self._slab_next_pos[layer_idx] == start_pos and (cur_w + q_len) <= cap:
                 self._slab_next_pos[layer_idx] = new_seq_len
             else:
                 rem_slots = cap - cur_w
@@ -3025,7 +3030,7 @@ class StoikovKVCache(DynamicCache):
                     start_pos, start_pos + rem_slots, device=key_states.device, dtype=torch.long
                 )
                 self._slab_next_pos[layer_idx] = new_seq_len
-            total_w = cur_w + 1
+            total_w = cur_w + q_len
 
             if total_w >= cap:
                 self._local_k[layer_idx] = bk[:, :, :total_w, :]
@@ -3205,6 +3210,22 @@ class StoikovKVCache(DynamicCache):
             l_cur = self._layer_seq_len[l_idx]
             if l_cur <= max_length:
                 continue
+            lk_cur = self._local_k[l_idx]
+            bk_cur = self._local_buf_k[l_idx]
+            if max_length > 0 and lk_cur is not None and bk_cur is not None and bk_cur.shape[0] == lk_cur.shape[0]:
+                cur_w = int(lk_cur.shape[-2])
+                cur_hist_floor = l_cur - cur_w
+                if max_length >= cur_hist_floor:
+                    # O(1) zero-alloc in-slab rollback: preserves _local_buf, _unified_k/v & _layer_lex_pack!
+                    new_w = max_length - cur_hist_floor
+                    self._layer_seq_len[l_idx] = max_length
+                    self._local_k[l_idx] = bk_cur[:, :, :new_w, :]
+                    self._local_v[l_idx] = self._local_buf_v[l_idx][:, :, :new_w, :]
+                    self._local_scores[l_idx] = self._local_buf_sc[l_idx][:, :, :new_w]
+                    self._local_positions[l_idx] = self._local_buf_pos[l_idx][:new_w]
+                    self._slab_scored_len[l_idx] = min(self._slab_scored_len[l_idx], new_w)
+                    self._slab_next_pos[l_idx] = max_length
+                    continue
             if max_length > 0:
                 self._materialize_pending_slab_scores(l_idx)
             self._layer_seq_len[l_idx] = max_length

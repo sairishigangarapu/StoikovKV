@@ -331,6 +331,8 @@ class TestSecurityHardening(unittest.TestCase):
 
         # 2. FastAPI: DNS rebinding Host, Cross-Origin CSRF POST/calibrate, & Chunked Body > limit
         old_max = server_config.max_request_bytes
+        old_fb = os.environ.get("STOIKOV_FORCE_FALLBACK")
+        os.environ["STOIKOV_FORCE_FALLBACK"] = "1"
         server_config.max_request_bytes = 1024
         try:
             with TestClient(app) as client:
@@ -360,6 +362,10 @@ class TestSecurityHardening(unittest.TestCase):
                 self.assertEqual(r_chunked.status_code, 413)
         finally:
             server_config.max_request_bytes = old_max
+            if old_fb is None:
+                os.environ.pop("STOIKOV_FORCE_FALLBACK", None)
+            else:
+                os.environ["STOIKOV_FORCE_FALLBACK"] = old_fb
 
         # 3. OpenAI ThreadingHTTPServer: DNS Rebinding Host & Cross-Origin POST blocked
         engine = StoikovInferenceEngine(

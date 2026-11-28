@@ -10,12 +10,13 @@ CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 
 class ModelConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
-    name: str = "Qwen/Qwen2.5-3B-Instruct"
+    name: str = "/mnt/storage/AI/Inkling-2-Mini"
     dtype: str = "float16"
     device: str = "cuda"
     attn_implementation: str = "sdpa"
     max_seq_len: int = 32768
     trust_remote_code: bool = False
+    use_real_model: bool = True
     fallback_to_mock: bool = True
 
 

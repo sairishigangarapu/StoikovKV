@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -30,38 +31,43 @@ def load_model_and_tokenizer():
     if _model is not None:
         return _model, _tokenizer, _artifacts
     
-    device = model_config.device
+    device = model_config.device if (model_config.device != "cuda" or torch.cuda.is_available()) else "cpu"
     dtype = torch.float16 if model_config.dtype == "float16" else torch.bfloat16
-    
-    # The tested fallback is the safe default.  A real checkpoint is opt-in
-    # because the long-context cache benchmark requires more VRAM than many
-    # dashboard machines provide.
+    force_fallback = os.environ.get("STOIKOV_FORCE_FALLBACK", "").strip() == "1"
+    has_local_checkpoint = os.path.isdir(model_config.name)
+    use_real = bool(
+        not force_fallback
+        and model_config.use_real_model
+        and (has_local_checkpoint or os.environ.get("STOIKOV_USE_REAL_MODEL", "").strip() == "1")
+    )
+
     model, tokenizer = load_engine_model(
         model_name=model_config.name,
         device=device,
         dtype=dtype,
-        use_real_model=False,
+        use_real_model=use_real,
         trust_remote_code=model_config.trust_remote_code,
     )
-    
+
     _artifacts = load_or_create_artifacts(model, artifacts_path=str(ARTIFACTS_PATH), tokenizer=tokenizer)
-    
+
     _model = model
     _tokenizer = tokenizer
     return model, tokenizer, _artifacts
 
 def create_cache_factory():
     model, tokenizer, artifacts = load_model_and_tokenizer()
-    
-    def make_cache(session_id: str = "default"):
+
+    def make_cache(session_id: str = "default", policy_mode: str = ""):
+        eff_policy = policy_mode or cache_config.policy_mode
         return StoikovKVCache(
             model=model,
             artifacts=artifacts,
             n_b=cache_config.n_b,
             keep_ratio=cache_config.keep_ratio,
             s_budget=cache_config.s_budget,
-            policy_mode=cache_config.policy_mode,
+            policy_mode=eff_policy,
             enable_hmm_decay=cache_config.enable_hmm_decay,
         )
-    
+
     return make_cache, model, tokenizer, artifacts

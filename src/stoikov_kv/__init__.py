@@ -64,6 +64,13 @@ from .atlas_memory import (
     apply_rope_to_atlas_keys,
     rectangular_attention,
 )
+from .inkling_engine import (
+    DEFAULT_INKLING_PATH,
+    Inkling2LoopForCausalLM,
+    build_or_load_inkling_artifacts,
+    is_inkling_model_path,
+    load_inkling_model_and_tokenizer,
+)
 
 __all__ = [
     "ROLE_RETRIEVAL_FP16",
@@ -114,4 +121,9 @@ __all__ = [
     "consolidate_kg_triples",
     "apply_rope_to_atlas_keys",
     "rectangular_attention",
+    "DEFAULT_INKLING_PATH",
+    "Inkling2LoopForCausalLM",
+    "build_or_load_inkling_artifacts",
+    "is_inkling_model_path",
+    "load_inkling_model_and_tokenizer",
 ]

@@ -241,8 +241,9 @@ class StoikovInferenceEngine:
                     draft_atoms=min(self.draft_atoms, self.s_budget),
                     verify_atoms=self.s_budget,
                     max_new_tokens=max_new_tokens,
-                    temperature=max(temperature, 0.05),
+                    temperature=temperature,
                     top_k=top_k,
+                    do_sample=(temperature > 0.0),
                 )
                 text = str(spec_res["generated_text"])
                 completion_tokens = int(spec_res["num_generated_tokens"])

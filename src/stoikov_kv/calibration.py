@@ -1102,6 +1102,11 @@ def load_model_and_tokenizer(
         tokenizer = FallbackQwen2Tokenizer(vocab_size=config.vocab_size)
         return model, tokenizer
 
+    from .inkling_engine import is_inkling_model_path, load_inkling_model_and_tokenizer
+
+    if is_inkling_model_path(model_name):
+        return load_inkling_model_and_tokenizer(model_name=model_name, device=device, dtype=dtype)
+
     try:
         import glob
         from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore

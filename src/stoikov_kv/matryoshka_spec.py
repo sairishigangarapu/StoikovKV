@@ -258,6 +258,100 @@ def matryoshka_speculative_generate(
             cur_gamma = min(gamma_spec, rem_budget)
             base_cache_len = cache.get_seq_length(0)
 
+            # Fast zero-stall greedy verification path when strict_rejection_sampling and not sampling
+            if strict_rejection_sampling and (not do_sample or temperature <= 0.0):
+                cache.set_matryoshka_mode(active_atoms=draft_atoms)
+                if hasattr(cache, "set_hikvp_draft_mode"):
+                    cache.set_hikvp_draft_mode(True)
+                draft_ids_fast: List[torch.Tensor] = []
+                step_inp = last_token
+                bytes_before_d = cache.cumulative_bytes_read
+                for _ in range(cur_gamma):
+                    out_q = model(
+                        input_ids=step_inp,
+                        past_key_values=cache,
+                        use_cache=True,
+                        output_attentions=False,
+                    )
+                    cand_tok = _extract_logits(out_q)[:, -1, :].argmax(dim=-1, keepdim=True)
+                    draft_ids_fast.append(cand_tok)
+                    step_inp = cand_tok
+                decode_bytes_read_total += int(cache.cumulative_bytes_read - bytes_before_d)
+
+                n_draft = len(draft_ids_fast)
+                cache.crop(base_cache_len)
+                cache.set_matryoshka_mode(active_atoms=verify_atoms)
+                if hasattr(cache, "set_hikvp_draft_mode"):
+                    cache.set_hikvp_draft_mode(False)
+
+                verify_inp = torch.cat([last_token] + draft_ids_fast, dim=1)  # [1, n_draft + 1]
+                bytes_before_v = cache.cumulative_bytes_read
+                out_p = model(
+                    input_ids=verify_inp,
+                    past_key_values=cache,
+                    use_cache=True,
+                    output_attentions=False,
+                    return_all_logits=True,
+                )
+                verify_step_bytes = int(cache.cumulative_bytes_read - bytes_before_v)
+                decode_bytes_read_total += verify_step_bytes
+                verify_passes += 1
+
+                p_argmax_gpu = _extract_logits(out_p)[0].argmax(dim=-1)  # [n_draft + 1]
+                d_vec_gpu = torch.cat(draft_ids_fast, dim=1)[0]          # [n_draft]
+                # Single GPU->CPU sync for the entire speculative cycle (0 intermediate .item() stalls!)
+                pair_cpu = torch.cat([d_vec_gpu, p_argmax_gpu], dim=0).tolist()
+                d_cpu = pair_cpu[:n_draft]
+                p_cpu = pair_cpu[n_draft:]
+
+                n_accepted_this_pass = 0
+                rejected = False
+                eos_id = getattr(getattr(model, "config", None), "eos_token_id", None)
+                for j in range(n_draft):
+                    total_drafted += 1
+                    if d_cpu[j] == p_cpu[j]:
+                        generated_tokens.append(int(d_cpu[j]))
+                        total_accepted_from_draft += 1
+                        expected_alpha_sum += 1.0
+                        n_accepted_this_pass += 1
+                        if eos_id is not None and int(d_cpu[j]) == int(eos_id):
+                            cache.crop(base_cache_len + j + 1)
+                            rejected = True
+                            break
+                    else:
+                        corr_tok = int(p_cpu[j])
+                        generated_tokens.append(corr_tok)
+                        cache.crop(base_cache_len + j + 1)
+                        last_token = torch.tensor([[corr_tok]], dtype=torch.long, device=device)
+                        rejected = True
+                        break
+
+                accepted_per_pass_list.append(n_accepted_this_pass)
+                if not rejected:
+                    if len(generated_tokens) < max_new_tokens:
+                        bonus_tok = int(p_cpu[n_draft])
+                        generated_tokens.append(bonus_tok)
+                        last_token = p_argmax_gpu[n_draft : n_draft + 1].unsqueeze(0)
+                    else:
+                        last_token = draft_ids_fast[-1]
+
+                new_total_len = base_cache_len + n_accepted_this_pass + 1
+                num_kv = cache.num_kv_heads
+                d_h = cache.head_dim
+                n_l = cache.num_layers
+                for k_step in range(n_accepted_this_pass + 1):
+                    step_ctx = base_cache_len + k_step + 1
+                    standard_fp16_decode_bytes_total += n_l * num_kv * step_ctx * d_h * 4
+                approx_ratio = verify_step_bytes / max(1, n_l * num_kv * max(1, new_total_len) * d_h * 4)
+                for k_step in range(n_accepted_this_pass + 1):
+                    step_ctx = base_cache_len + k_step + 1
+                    standard_verify_decode_bytes_total += int(
+                        approx_ratio * n_l * num_kv * step_ctx * d_h * 4
+                    )
+                if eos_id is not None and generated_tokens and generated_tokens[-1] == int(eos_id):
+                    break
+                continue
+
             # ---- A. Draft Step (active_atoms = draft_atoms) ----
             cache.set_matryoshka_mode(active_atoms=draft_atoms)
             if hasattr(cache, "set_hikvp_draft_mode"):

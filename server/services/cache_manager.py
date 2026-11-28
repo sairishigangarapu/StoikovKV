@@ -48,17 +48,43 @@ class CacheManager:
                 self._session_async_locks[sid] = lock
             return lock
 
-    def get_or_create(self, session_id: Optional[str] = None) -> Tuple[str, StoikovKVCache]:
+    def _build_cache(self, sid: str, policy_mode: Optional[str] = None) -> StoikovKVCache:
+        if policy_mode:
+            try:
+                return self.cache_factory(sid, policy_mode=policy_mode)
+            except TypeError:
+                pass
+        return self.cache_factory(sid)
+
+    def get_or_create(
+        self,
+        session_id: Optional[str] = None,
+        policy_mode: Optional[str] = None,
+    ) -> Tuple[str, StoikovKVCache]:
         sid = self.normalize_session_id(session_id, allow_generate=True)
         with self._lock:
             if sid in self.caches:
+                existing = self.caches[sid]
+                if policy_mode and getattr(existing, "policy_mode", policy_mode) != policy_mode:
+                    self.caches[sid] = self._build_cache(sid, policy_mode=policy_mode)
                 self.caches.move_to_end(sid)
                 return sid, self.caches[sid]
             while len(self.caches) >= self.max_sessions:
                 evicted_id, _ = self.caches.popitem(last=False)
                 self._session_async_locks.pop(evicted_id, None)
-            self.caches[sid] = self.cache_factory(sid)
+            self.caches[sid] = self._build_cache(sid, policy_mode=policy_mode)
             return sid, self.caches[sid]
+
+    def set_session_cache(self, session_id: Optional[str], cache: StoikovKVCache) -> str:
+        sid = self.normalize_session_id(session_id, allow_generate=True)
+        with self._lock:
+            if sid not in self.caches:
+                while len(self.caches) >= self.max_sessions:
+                    evicted_id, _ = self.caches.popitem(last=False)
+                    self._session_async_locks.pop(evicted_id, None)
+            self.caches[sid] = cache
+            self.caches.move_to_end(sid)
+            return sid
 
     def crop_session(self, session_id: str, max_length: int) -> None:
         sid = self.normalize_session_id(session_id, allow_generate=False)
@@ -85,7 +111,12 @@ class CacheManager:
         sid = self.normalize_session_id(session_id, allow_generate=False)
         with self._lock:
             if sid in self.caches:
-                return self.caches[sid].get_telemetry_summary()
+                c = self.caches[sid]
+                summary = dict(c.get_telemetry_summary())
+                perf = getattr(c, "_last_gen_perf", None)
+                if isinstance(perf, dict):
+                    summary.update(perf)
+                return summary
         return {}
 
 

@@ -55,7 +55,7 @@ export function KVPressureGauge({ sessionId }: { sessionId: string }) {
     <div className="bg-card border border-border rounded-xl p-4 shadow-sm space-y-3.5">
       <div className="flex items-center justify-between border-b border-border/60 pb-3">
         <div className="flex items-center gap-2">
-          <Gauge className="w-5 h-5 text-sky-400" />
+          <Gauge className="w-5 h-5 text-sky-400" aria-hidden="true" />
           <div>
             <h3 className="font-semibold text-sm text-white">VRAM Pressure &amp; Drift Controller</h3>
             <p className="text-[11px] text-gray-400">Avellaneda-Stoikov inventory &amp; 2-state HMM decay</p>
@@ -70,7 +70,7 @@ export function KVPressureGauge({ sessionId }: { sessionId: string }) {
       <div className="bg-bg/60 border border-border/70 rounded-lg p-3 space-y-1.5">
         <div className="flex justify-between items-center text-xs">
           <span className="text-gray-300 font-medium flex items-center gap-1.5">
-            <Cpu className="w-3.5 h-3.5 text-emerald-400" /> {gpu?.name || 'CUDA Device'}
+            <Cpu className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /> {gpu?.name || 'CUDA Device'}
           </span>
           <span className="font-mono text-white font-bold">{vramPct.toFixed(1)}%</span>
         </div>

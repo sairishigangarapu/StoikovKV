@@ -49,14 +49,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--device", default=None, help="Device override (e.g., cuda, cpu)")
 
     # 2. stoikov chat
-    p_chat = sub.add_parser("chat", help="Generate text with StoikovKVCache and print telemetry")
-    p_chat.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct", help="Model ID or local path")
+    p_chat = sub.add_parser("chat", help="Generate text/code with StoikovKVCache and print telemetry")
+    p_chat.add_argument("--model", default="/mnt/storage/AI/Inkling-2-Mini", help="Model ID or local path")
     p_chat.add_argument("--artifacts", default="artifacts/calibrated_artifacts.pt", help="Calibrated artifacts path")
-    p_chat.add_argument("--prompt", default="Explain how hybrid KV-cache routing reduces memory bandwidth:", help="Prompt string")
-    p_chat.add_argument("--max-new-tokens", type=int, default=32, help="Max new tokens to generate")
+    p_chat.add_argument(
+        "--prompt",
+        default="Prompt: Write a comprehensive high-performance Python class implementing a multi-producer multi-consumer ring buffer with atomic sequence numbers.\nAnswer:\n",
+        help="Prompt string",
+    )
+    p_chat.add_argument("--max-new-tokens", type=int, default=160, help="Max new tokens to generate")
+    p_chat.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 = fast greedy)")
+    p_chat.add_argument("--gamma-spec", type=int, default=6, help="Matryoshka speculative lookahead steps")
     p_chat.add_argument("--policy", default="hybrid", choices=["hybrid", "full_fp16", "standalone_h2o", "standalone_lexico"])
     p_chat.add_argument("--no-speculative", action="store_true", help="Disable Matryoshka speculative decoding")
-    p_chat.add_argument("--real-model", action="store_true", help="Load real HuggingFace/local weights")
+    p_chat.add_argument("--compare-speed", action="store_true", help="Run head-to-head Full FP16 vs StoikovKV speed benchmark")
+    p_chat.add_argument("--real-model", action="store_true", help="Load real HuggingFace/local Inkling-2-Mini weights")
     p_chat.add_argument("--load-in-4bit", action="store_true", help="Use 4-bit NF4 quantization")
     p_chat.add_argument("--trust-remote-code", action="store_true", help="Explicitly allow HuggingFace remote code")
     p_chat.add_argument("--device", default=None, help="Device override (e.g., cuda, cpu)")
@@ -128,6 +135,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "chat":
         max_new_tokens = require_bounded_int(args.max_new_tokens, "max_new_tokens", 1, 4096)
+        gamma_spec = require_bounded_int(args.gamma_spec, "gamma_spec", 1, 32)
         validate_safe_path(args.artifacts)
         engine = StoikovInferenceEngine.from_pretrained(
             model_name=args.model,
@@ -136,12 +144,67 @@ def main(argv: Optional[List[str]] = None) -> int:
             use_real_model=args.real_model,
             load_in_4bit=args.load_in_4bit,
             policy_mode=args.policy,
+            keep_ratio=0.15,
+            gamma_spec=gamma_spec,
             speculative=not args.no_speculative,
             trust_remote_code=args.trust_remote_code,
         )
+        if args.compare_speed:
+            # Warmup GPU kernels once before head-to-head race
+            _ = engine.generate_text(
+                prompt=args.prompt, max_new_tokens=8, temperature=args.temperature, speculative=False, policy_mode="full_fp16"
+            )
+            _ = engine.generate_text(
+                prompt=args.prompt, max_new_tokens=12, temperature=args.temperature, speculative=True, policy_mode="hybrid"
+            )
+            base_res = engine.generate_text(
+                prompt=args.prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=args.temperature,
+                speculative=False,
+                policy_mode="full_fp16",
+            )
+            skv_res = engine.generate_text(
+                prompt=args.prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=args.temperature,
+                speculative=True,
+                policy_mode="hybrid",
+            )
+            b_tps = float(base_res["telemetry"]["tokens_per_sec"])
+            s_tps = float(skv_res["telemetry"]["tokens_per_sec"])
+            speedup = s_tps / max(b_tps, 1e-6)
+            lat_cut = (1.0 - (b_tps / max(s_tps, 1e-6))) * 100.0 if s_tps > b_tps else 0.0
+            print(
+                json.dumps(
+                    {
+                        "model": args.model,
+                        "completion_tokens": skv_res["completion_tokens"],
+                        "baseline_full_fp16": {
+                            "tokens_per_sec": round(b_tps, 2),
+                            "ms_per_token": round(1000.0 / max(b_tps, 1e-6), 2),
+                            "kv_bytes": base_res["telemetry"]["compressed_bytes"],
+                        },
+                        "stoikov_kv_matryoshka": {
+                            "tokens_per_sec": round(s_tps, 2),
+                            "ms_per_token": round(1000.0 / max(s_tps, 1e-6), 2),
+                            "kv_bytes": skv_res["telemetry"]["compressed_bytes"],
+                            "memory_savings_pct": round(skv_res["telemetry"]["memory_savings_pct"], 2),
+                            "acceptance_rate": round(skv_res["telemetry"]["acceptance_rate"], 4),
+                        },
+                        "speedup_x": round(speedup, 2),
+                        "latency_reduction_pct": round(lat_cut, 2),
+                        "generated_code": skv_res["text"],
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
         res = engine.generate_text(
             prompt=args.prompt,
             max_new_tokens=max_new_tokens,
+            temperature=args.temperature,
             speculative=not args.no_speculative,
             policy_mode=args.policy,
         )
