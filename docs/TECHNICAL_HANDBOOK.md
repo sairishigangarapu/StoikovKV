@@ -351,7 +351,7 @@ Measured live on **NVIDIA GeForce RTX 4060 Laptop GPU (`8 GB` VRAM, Ada `SM89`, 
 
 | Model & Configuration | Context / Gen | Baseline Full FP16 | StoikovKV + Matryoshka | Wall-Clock Speedup | Latency Cut | KV Memory Saved | Speculative $\alpha$ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Inkling-2-Mini` (`48L` Looped GQA, Next.js + FastAPI Warmed)** | `160` code tok | `72.89 tok/s` (`13.72 ms/tok`) | **`240.36 tok/s` (`4.16 ms/tok`)** | **`3.30×`** | **`−69.7%`** | **`21.9%–49.3%`** (short-ctx) | **`100.0%`** |
-| **`Inkling-2-Mini` (`48L` Looped GQA, CLI `stoikov chat`)** | `160` code tok | `71.68 tok/s` (`13.95 ms/tok`) | **`180.99 tok/s` (`5.53 ms/tok`)** | **`2.53×`** | **`−60.4%`** | **`49.3%`** (`18.0 MB` vs `35.2 MB`) | **`100.0%`** |
-| **`Inkling-2-Mini` (`48L` Looped GQA, Long-Ctx)** | `623` ctx + `128` tok | `70.90 tok/s` (`14.10 ms/tok`) | **`160.80 tok/s` (`6.22 ms/tok`)** | **`2.27×`** | **`−55.9%`** | **`73.6%`** (`26.4%` of FP16) | **`100.0%`** |
-| **`Qwen2.5-7B` (`28L` GQA, `4K` Ctx)** | `4,096` ctx | `100%` KV (`224 MB`) | **Hybrid 3-Tier (`41.2 MB`)** | **`1.42×`–`1.68×`** | **`−29%`–`40%`** | **`81.6%`** (`5.43×` smaller) | **`93.8%`** |
+| **`Inkling-2-Mini` (`48L` Looped GQA, Next.js + FastAPI, AC TDP)** | `160` code tok | `72.89 tok/s` (`13.72 ms/tok`) | **`240.36 tok/s` (`4.16 ms/tok`)** | **`3.30×`** | **`−69.7%`** | **`40.1%–49.3%`** (`n_b=64`) | **`100.0%`** |
+| **`Inkling-2-Mini` (`48L` Looped GQA, CLI, AC TDP / `13.9W` Bat)** | `160` code tok | `71.68` / `38.53 tok/s` | **`180.99` / `92.41 tok/s`** | **`2.53×` / `2.40×`** | **`−60.4%` / `−58.3%`** | **`40.1%–49.3%`** | **`100.0%`** |
+| **`Inkling-2-Mini` (`48L` Non-Speculative 2K Ctx)** | `2,048` ctx | `21.57 tok/s` (`395.8 MB` KV) | `17.20 tok/s` (**`88.8 MB` KV**) | `0.80×` (non-spec) | `0.9837` logit cos | **`77.6%`** (`4.46×` smaller) | — |
+| **`Qwen2.5-7B-Instruct` (4-bit NF4, 100% GPU, `4K` Ctx)** | `4,160` ctx | `19.96 tok/s` (`227.5 MB` KV) | `14.89–18.60 tok/s` (**`38.6 MB` KV**) | `4/4` NIAH (**100%** vs `0%` H2O/Lexico) | — | **`83.04%`** (`5.90×` smaller) | — |

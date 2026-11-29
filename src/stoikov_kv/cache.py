@@ -190,582 +190,13 @@ except Exception:
         setattr(sys.modules["transformers"], "cache_utils", cu_mod)
 
 
-# ============================================================================
-# Standalone Artifact Initialization (`create_mock_artifacts`)
-# ============================================================================
+from .artifacts import create_mock_artifacts, load_or_create_artifacts
+from .controller import (
+    HMMTopicShiftController,
+    OnlineRegimeChangeController,
+    stoikov_control_step,
+)
 
-
-@torch.no_grad()
-def create_mock_artifacts(
-    model: nn.Module,
-    tokenizer: Optional[Any] = None,
-    save_path: Optional[str] = None,
-    subspace_rank: int = 16,
-    dict_atoms: int = 1024,
-    ridge_lambda2: float = 0.1,
-    seed: int = 42,
-) -> Dict[str, Any]:
-    """
-    Initializes `U_Q`, `head_roles`, `D`, `W_ridge`, and `head_entropy` from a single fast
-    forward pass (`output_attentions=False`) using forward hooks on `q_proj`, `k_proj`,
-    and `v_proj`. Never requires `output_attentions=True`.
-
-    Target Shapes:
-    - `U_Q`: `[num_layers, num_kv_heads, head_dim, r]` (`r = min(subspace_rank, head_dim)`)
-    - `head_roles`: `[num_layers, num_kv_heads]` (`torch.long` in `{0, 1, 2}`)
-    - `D`: `[num_layers, head_dim, dict_atoms]`
-    - `W_ridge`: `[num_layers, dict_atoms, head_dim]`
-    - `head_entropy`: `[num_layers, num_kv_heads]`
-    """
-    cfg_eff = (
-        getattr(model.config, "text_config", None)
-        if getattr(model.config, "hidden_size", None) is None
-        and getattr(model.config, "text_config", None) is not None
-        else model.config
-    )
-    head_dim = int(
-        getattr(cfg_eff, "head_dim", None)
-        or (int(cfg_eff.hidden_size) // int(cfg_eff.num_attention_heads))
-    )
-    eff_rank = min(int(subspace_rank), head_dim)
-    dims = _inspect_model_architecture(model, r_subspace=eff_rank, dict_atoms=dict_atoms)
-    num_layers = dims["num_layers"]
-    num_q_heads = dims["num_q_heads"]
-    num_kv_heads = dims["num_kv_heads"]
-    q_per_kv = dims["q_per_kv"]
-    rope_theta = float(dims["rope_theta"])
-    device = dims["device"]
-    model_dtype = dims["dtype"]
-    layers = dims["layers_module"]
-
-    q_captured: Dict[int, torch.Tensor] = {}
-    k_captured: Dict[int, torch.Tensor] = {}
-    v_captured: Dict[int, torch.Tensor] = {}
-    handles: List[Any] = []
-
-    def _make_hook(store: Dict[int, torch.Tensor], l_idx: int, n_heads: int, apply_rope: bool):
-        def _hook(_mod: nn.Module, _inp: Any, out: torch.Tensor) -> None:
-            t = out[0] if isinstance(out, tuple) else out
-            bsz, seq_len, _ = t.shape
-            reshaped = t.detach().view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
-            if apply_rope:
-                cos, sin = _compute_rope_cos_sin(
-                    seq_len=seq_len,
-                    head_dim=head_dim,
-                    device=reshaped.device,
-                    dtype=reshaped.dtype,
-                    rope_theta=rope_theta,
-                )
-                reshaped = _apply_rotary_pos_emb(reshaped, cos, sin)
-            store[l_idx] = reshaped
-
-        return _hook
-
-    try:
-        for l_idx in range(num_layers):
-            attn = getattr(layers[l_idx], "self_attn", None) or getattr(layers[l_idx], "attn", None)
-            if hasattr(attn, "q_proj") and hasattr(attn, "k_proj") and hasattr(attn, "v_proj"):
-                handles.append(
-                    attn.q_proj.register_forward_hook(_make_hook(q_captured, l_idx, num_q_heads, True))
-                )
-                handles.append(
-                    attn.k_proj.register_forward_hook(_make_hook(k_captured, l_idx, num_kv_heads, True))
-                )
-                handles.append(
-                    attn.v_proj.register_forward_hook(_make_hook(v_captured, l_idx, num_kv_heads, False))
-                )
-
-        # Build a single fast batch of diverse synthetic/tokenized sequences (no output_attentions)
-        vocab_sz = int(getattr(cfg_eff, "vocab_size", 32768))
-        gen = torch.Generator(device="cpu").manual_seed(int(seed))
-        input_ids = torch.randint(16, min(8192, vocab_sz), (4, 48), generator=gen).to(device)
-        if tokenizer is not None:
-            sample_texts = [
-                "System configuration: API_PORT = 8443. The secret passkey is 94812. Maintain low latency.",
-                "def forward_attention(q, k, v): return torch.nn.functional.scaled_dot_product_attention(q, k, v)",
-                ".container { display: flex; backdrop-filter: blur(12px); padding: 1.5rem; border-radius: 8px; }",
-                "StoikovKV routes retrieval heads to FP16, peaked heads to H2O, and diffuse heads to Lexico.",
-            ]
-            for b_i, txt in enumerate(sample_texts):
-                enc = tokenizer(txt, return_tensors="pt")
-                ids = enc["input_ids"] if isinstance(enc, dict) else enc.input_ids
-                take = min(48, int(ids.shape[-1]))
-                input_ids[b_i, :take] = ids[0, :take].to(device)
-
-        was_training = model.training
-        model.eval()
-        try:
-            _ = model(input_ids=input_ids, output_attentions=False, use_cache=False)
-        except TypeError:
-            _ = model(input_ids=input_ids)
-        if was_training:
-            model.train()
-    finally:
-        for h in handles:
-            h.remove()
-
-    U_Q = torch.zeros(
-        (num_layers, num_kv_heads, head_dim, eff_rank),
-        dtype=model_dtype,
-        device=device,
-    )
-    D = torch.zeros(
-        (num_layers, head_dim, dict_atoms),
-        dtype=model_dtype,
-        device=device,
-    )
-    W_ridge = torch.zeros(
-        (num_layers, dict_atoms, head_dim),
-        dtype=model_dtype,
-        device=device,
-    )
-    head_entropy = torch.zeros((num_layers, num_kv_heads), dtype=torch.float32, device=device)
-    retrieval_Proxy = torch.zeros((num_layers, num_kv_heads), dtype=torch.float32, device=device)
-
-    eye_atoms = torch.eye(dict_atoms, dtype=torch.float32, device=device)
-    gen_dev = torch.Generator(device="cpu").manual_seed(int(seed) + 101)
-
-    for l_idx in range(num_layers):
-        q_t = q_captured.get(l_idx)
-        k_t = k_captured.get(l_idx)
-        v_t = v_captured.get(l_idx)
-
-        if q_t is not None:
-            # q_t: [bsz, num_q_heads, seq_len, head_dim]
-            bsz, _, slen, _ = q_t.shape
-            q_grouped = (
-                q_t.view(bsz, num_kv_heads, q_per_kv, slen, head_dim)
-                .permute(1, 0, 3, 2, 4)
-                .reshape(num_kv_heads, bsz * slen * q_per_kv, head_dim)
-                .float()
-            )
-            for h_kv in range(num_kv_heads):
-                mat_q = q_grouped[h_kv]
-                mat_q = torch.nan_to_num(mat_q, nan=0.0, posinf=0.0, neginf=0.0)
-                try:
-                    _, s_vals, Vh = torch.linalg.svd(mat_q, full_matrices=False)
-                except RuntimeError:
-                    _, s_vals, Vh = torch.linalg.svd(mat_q.cpu(), full_matrices=False)
-                    s_vals = s_vals.to(device)
-                    Vh = Vh.to(device)
-                basis = Vh[:eff_rank, :].T
-                # Deterministic sign canonicalization
-                max_idx = torch.argmax(basis.abs(), dim=0, keepdim=True)
-                signs = torch.sign(torch.gather(basis, 0, max_idx))
-                signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-                basis = basis * signs
-                U_Q[l_idx, h_kv] = basis.to(dtype=model_dtype)
-
-                # Proxy spectral entropy from singular value concentration
-                p_sv = (s_vals ** 2) / (torch.sum(s_vals ** 2) + 1e-8)
-                ent = -torch.sum(p_sv * torch.log(p_sv.clamp_min(1e-12)))
-                head_entropy[l_idx, h_kv] = ent
-                retrieval_Proxy[l_idx, h_kv] = float(s_vals[0].item())
-
-        if k_t is not None and v_t is not None:
-            kv_samples = torch.cat(
-                [
-                    k_t.reshape(-1, head_dim).float(),
-                    v_t.reshape(-1, head_dim).float(),
-                ],
-                dim=0,
-            )
-            kv_samples = torch.nan_to_num(kv_samples, nan=0.0, posinf=0.0, neginf=0.0)
-            try:
-                _, _, Vh_kv = torch.linalg.svd(kv_samples, full_matrices=False)
-            except RuntimeError:
-                _, _, Vh_kv = torch.linalg.svd(kv_samples.cpu(), full_matrices=False)
-                Vh_kv = Vh_kv.to(device)
-            r_kv = Vh_kv.shape[0]
-            rand_atoms = torch.randn(
-                (head_dim, dict_atoms), generator=gen_dev, dtype=torch.float32
-            ).to(device)
-            rand_atoms[:, :r_kv] = Vh_kv.T
-            # Mix principal components to form an overcomplete normalized dictionary
-            mix = torch.randn((r_kv, dict_atoms - r_kv), generator=gen_dev, dtype=torch.float32).to(device)
-            rand_atoms[:, r_kv:] = Vh_kv.T @ mix + 0.10 * rand_atoms[:, r_kv:]
-            D_l = F.normalize(rand_atoms, p=2.0, dim=0, eps=1e-8)
-        else:
-            rand_atoms = torch.randn(
-                (head_dim, dict_atoms), generator=gen_dev, dtype=torch.float32
-            ).to(device)
-            D_l = F.normalize(rand_atoms, p=2.0, dim=0, eps=1e-8)
-
-        gram = D_l.T @ D_l + float(ridge_lambda2) * eye_atoms
-        W_l = torch.linalg.solve(gram, D_l.T)
-        D[l_idx] = D_l.to(dtype=model_dtype)
-        W_ridge[l_idx] = W_l.to(dtype=model_dtype)
-
-    # Assign head_roles: top 5% retrieval -> 0, remaining < 90th percentile entropy -> 1, >= 90th -> 2
-    # Using 90th percentile (was median) to minimize Lexico heads (diffuse = lossy, CSS ~0.46).
-    # H2O heads have high fidelity (CSS ~0.96). With 90th percentile: ~5% Retrieval, ~85% H2O, ~10% Lexico.
-    total_heads = num_layers * num_kv_heads
-    num_ret = max(1, int(round(0.05 * total_heads)))
-    flat_ret = retrieval_Proxy.view(-1)
-    top_ret_idx = torch.topk(flat_ret, k=num_ret, largest=True).indices
-    head_roles_flat = torch.full((total_heads,), ROLE_DIFFUSE_LEXICO, dtype=torch.long, device=device)
-    is_ret_mask = torch.zeros(total_heads, dtype=torch.bool, device=device)
-    is_ret_mask[top_ret_idx] = True
-    head_roles_flat[is_ret_mask] = ROLE_RETRIEVAL_FP16
-
-    rem_idx = (~is_ret_mask).nonzero(as_tuple=False).squeeze(-1)
-    if rem_idx.numel() > 0:
-        rem_ent = head_entropy.view(-1)[rem_idx]
-        entropy_threshold = torch.quantile(rem_ent, 0.90)
-        peaked_mask = rem_ent < entropy_threshold
-        if not torch.any(peaked_mask) and rem_idx.numel() > 1:
-            peaked_mask[: rem_idx.numel() // 2] = True
-        head_roles_flat[rem_idx[peaked_mask]] = ROLE_PEAKED_H2O
-        head_roles_flat[rem_idx[~peaked_mask]] = ROLE_DIFFUSE_LEXICO
-
-    # Co-locate ROLE_DIFFUSE_LEXICO with ROLE_RETRIEVAL_FP16 layers so every
-    # ROLE_PEAKED_H2O layer is layer-pure (`all_h2o == True`) and never needs dummy padding.
-    head_roles = head_roles_flat.view(num_layers, num_kv_heads)
-    n_lex_target = int((head_roles == ROLE_DIFFUSE_LEXICO).sum().item())
-    ret_layers = [
-        l_idx for l_idx in range(num_layers) if bool((head_roles[l_idx] == ROLE_RETRIEVAL_FP16).any().item())
-    ]
-    non_ret_layers = [l_idx for l_idx in range(num_layers) if l_idx not in ret_layers]
-    for l_idx in range(num_layers):
-        for h_idx in range(num_kv_heads):
-            if head_roles[l_idx, h_idx] != ROLE_RETRIEVAL_FP16:
-                head_roles[l_idx, h_idx] = ROLE_PEAKED_H2O
-    lex_assigned = 0
-    for l_idx in ret_layers:
-        for h_idx in range(num_kv_heads):
-            if head_roles[l_idx, h_idx] != ROLE_RETRIEVAL_FP16:
-                head_roles[l_idx, h_idx] = ROLE_DIFFUSE_LEXICO
-                lex_assigned += 1
-    if lex_assigned < n_lex_target and non_ret_layers:
-        layer_ent = [(float(head_entropy[l_idx].mean().item()), l_idx) for l_idx in non_ret_layers]
-        layer_ent.sort(key=lambda x: x[0], reverse=True)
-        for _, l_idx in layer_ent:
-            if lex_assigned >= n_lex_target:
-                break
-            head_roles[l_idx, :] = ROLE_DIFFUSE_LEXICO
-            lex_assigned += num_kv_heads
-
-    artifacts = {
-        "U_Q": U_Q,
-        "head_roles": head_roles,
-        "D": D,
-        "W_ridge": W_ridge,
-        "head_entropy": head_entropy,
-        "is_mock": True,
-    }
-    if save_path is not None:
-        secure_torch_save(artifacts, save_path)
-    return artifacts
-
-
-def load_or_create_artifacts(
-    model: nn.Module,
-    artifacts_path: str = "calibrated_artifacts.pt",
-    tokenizer: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """
-    Loads `calibrated_artifacts.pt` if it exists on disk and matches `model` dimensions;
-    otherwise initializes artifacts on the fly via `create_mock_artifacts(model)`.
-    """
-    cfg_eff = (
-        getattr(model.config, "text_config", None)
-        if getattr(model.config, "hidden_size", None) is None
-        and getattr(model.config, "text_config", None) is not None
-        else model.config
-    )
-    head_dim = int(
-        getattr(cfg_eff, "head_dim", None)
-        or (int(cfg_eff.hidden_size) // int(cfg_eff.num_attention_heads))
-    )
-    dims = _inspect_model_architecture(model, r_subspace=min(16, head_dim), dict_atoms=1024)
-    device = dims["device"]
-    dtype = dims["dtype"]
-
-    resolved_path = artifacts_path
-    if resolved_path:
-        validate_safe_path(resolved_path)
-        if not os.path.exists(resolved_path):
-            alt = os.path.join("artifacts", os.path.basename(resolved_path))
-            if os.path.exists(alt):
-                validate_safe_path(alt)
-                resolved_path = alt
-
-    if resolved_path and os.path.exists(resolved_path):
-        loaded = safe_torch_load(resolved_path, map_location=device)
-        if not isinstance(loaded, dict):
-            raise ValueError("Invalid calibrated artifacts format: expected dictionary.")
-        u_q = loaded.get("U_Q")
-        d_mat = loaded.get("D")
-        w_mat = loaded.get("W_ridge")
-        roles_t = loaded.get("head_roles")
-        if (
-            isinstance(u_q, torch.Tensor)
-            and isinstance(d_mat, torch.Tensor)
-            and isinstance(w_mat, torch.Tensor)
-            and isinstance(roles_t, torch.Tensor)
-            and u_q.ndim == 4
-            and u_q.shape[0] == dims["num_layers"]
-            and u_q.shape[1] == dims["num_kv_heads"]
-            and u_q.shape[2] == dims["head_dim"]
-            and roles_t.shape == (dims["num_layers"], dims["num_kv_heads"])
-        ):
-            if not (torch.isfinite(u_q).all() and torch.isfinite(d_mat).all() and torch.isfinite(w_mat).all()):
-                raise ValueError("Calibrated artifacts contain non-finite NaN/Inf tensor values.")
-            roles_long = roles_t.to(dtype=torch.long)
-            if int(roles_long.min().item()) < 0 or int(roles_long.max().item()) > 3:
-                raise ValueError("Calibrated head_roles contain invalid tier role IDs outside [0, 3].")
-            frame = str(loaded.get("dict_key_frame", "post_rope"))
-            if frame not in ("pre_rope", "post_rope"):
-                raise ValueError(f"Invalid dict_key_frame {frame!r}; expected 'pre_rope' or 'post_rope'.")
-            rope_theta = float(
-                loaded.get("rope_theta", getattr(cfg_eff, "rope_theta", 1000000.0))
-            )
-            if not math.isfinite(rope_theta) or rope_theta <= 0.0 or rope_theta > 1e10:
-                raise ValueError(f"Invalid rope_theta {rope_theta!r} in calibrated artifacts.")
-            return {
-                "U_Q": u_q.to(device=device, dtype=dtype),
-                "head_roles": roles_long.to(device=device),
-                "D": d_mat.to(device=device, dtype=dtype),
-                "W_ridge": w_mat.to(device=device, dtype=dtype),
-                "head_entropy": loaded.get(
-                    "head_entropy",
-                    torch.zeros((dims["num_layers"], dims["num_kv_heads"]), device=device),
-                ).to(device=device),
-                "is_mock": bool(loaded.get("is_mock", False)),
-                "dict_key_frame": frame,
-                "rope_theta": rope_theta,
-            }
-
-    if str(getattr(model.config, "model_type", "")).lower() == "inkling2_loop":
-        from .inkling_engine import build_or_load_inkling_artifacts
-
-        return build_or_load_inkling_artifacts(model=model, tokenizer=tokenizer)
-
-    return create_mock_artifacts(model=model, tokenizer=tokenizer, save_path=None)
-
-
-# ============================================================================
-# Online Regime-Change Decay Controller (EMA Centroid/Deviation Detector)
-# ============================================================================
-
-
-def stoikov_control_step(
-    inventory_q: float,
-    sigma_sq: float,
-    gamma_risk: float = 0.5,
-    kappa_arrival: float = 1.5,
-) -> Tuple[float, float]:
-    """
-    Exact Avellaneda-Stoikov (2008) reservation skew & optimal half-spread:
-        skew = q_t * gamma * sigma_t^2
-        delta* = 0.5 * gamma * sigma_t^2 + (1 / gamma) * ln(1 + gamma / kappa)
-    """
-    g = max(float(gamma_risk), 1e-4)
-    k = max(float(kappa_arrival), 1e-4)
-    s2 = max(float(sigma_sq), 0.0)
-    skew = float(inventory_q) * g * s2
-    half_spread = 0.5 * g * s2 + (1.0 / g) * math.log(1.0 + g / k)
-    return skew, half_spread
-
-
-@dataclass
-class OnlineRegimeChangeController:
-    """
-    Online Avellaneda-Stoikov Inventory & Regime-Change Controller for StoikovKV
-    (exported with legacy alias `HMMTopicShiftController`):
-    - Tracks EMA centroid and instantaneous drift volatility `sigma_t^2 = ema_dev^2`.
-    - Computes normalized KV inventory pressure `q_t = clip((L_t - L_target) / L_target, -1, 1)`
-      and applies the Avellaneda-Stoikov reservation skew `q_t * gamma * sigma_t^2` and optimal
-      half-spread `delta*` to adapt `keep_ratio` smoothly (retaining more heavy hitters when
-      VRAM headroom `q_t < 0` is ample, and tightening back to `keep_ratio` as `q_t -> +1`).
-    - Triggers a single-step shift decay (`beta_t = beta_shift = 0.65`) on regime shifts (`z > 1.4`).
-    """
-
-    beta_stationary: float = 1.0
-    beta_shift: float = 0.65
-    keep_ratio: float = 0.20
-    s_budget: int = 16
-    shift_z_threshold: float = 1.4
-    ema_alpha: float = 0.15
-    enable_hmm_decay: bool = True
-    enable_stoikov_control: bool = True
-    gamma_risk: float = 0.5
-    kappa_arrival: float = 1.5
-    inventory_target_tokens: int = 2048
-    hawkes_alpha: float = 0.6
-    hawkes_beta: float = 0.25
-    vpin_threshold: float = 0.42
-    max_h2o_tokens: int = 0
-
-    # Telemetry state
-    ema_centroid: Optional[torch.Tensor] = None
-    ema_signed_drift: Optional[torch.Tensor] = None
-    ema_abs_step: float = 0.0
-    ema_dev: float = 0.05
-    last_z_score: float = 0.0
-    last_vpin: float = 0.0
-    last_beta_t: float = 1.0
-    last_kappa_t: float = 1.5
-    last_liquidity_rebate: float = 0.0
-    last_inventory_q: float = 0.0
-    last_reservation_skew: float = 0.0
-    last_half_spread: float = 0.0
-    last_keep_ratio: float = 0.20
-    shift_events: int = 0
-    step_history: List[Dict[str, float]] = field(default_factory=list)
-
-    def reset(self) -> None:
-        self.ema_centroid = None
-        self.ema_signed_drift = None
-        self.ema_abs_step = 0.0
-        self.ema_dev = 0.05
-        self.last_z_score = 0.0
-        self.last_vpin = 0.0
-        self.last_beta_t = self.beta_stationary if self.enable_hmm_decay else 1.0
-        self.last_kappa_t = self.kappa_arrival
-        self.last_liquidity_rebate = 0.0
-        self.last_inventory_q = 0.0
-        self.last_reservation_skew = 0.0
-        self.last_half_spread = 0.0
-        self.last_keep_ratio = self.keep_ratio
-        self.shift_events = 0
-        self.step_history.clear()
-
-    def compute_dynamic_keep_ratio(self, seq_len: int) -> float:
-        """
-        Evaluates the Avellaneda-Stoikov + Hawkes + GLFT/Almgren-Chriss retention ratio `keep_ratio_t`:
-        - Hawkes (1971) self-exciting arrival `kappa_t >= kappa_0` narrows `delta_t*`, yielding a
-          non-negative liquidity rebate `Delta_delta_t = delta*(kappa_0) - delta*(kappa_t) >= 0`
-          that expands admission during dense entity/topic bursts.
-        - Almgren-Chriss (2001) convex overload urgency `sinh(2*q_t)/sinh(2)` + optional GLFT (2013)
-          terminal barrier `max_h2o_tokens` enforce VRAM tightening when `q_t > 0` even as `sigma_t^2 -> 0`.
-        """
-        if not self.enable_stoikov_control:
-            self.last_keep_ratio = self.keep_ratio
-            return self.keep_ratio
-        target = float(max(128, self.inventory_target_tokens))
-        q_t = max(-1.0, min(1.0, (float(seq_len) - target) / target))
-        sigma_sq = float(self.ema_dev * self.ema_dev)
-        eff_kappa = max(float(self.kappa_arrival), float(self.last_kappa_t))
-        skew, half_spread = stoikov_control_step(
-            q_t, sigma_sq, gamma_risk=self.gamma_risk, kappa_arrival=eff_kappa
-        )
-        _, half_spread_0 = stoikov_control_step(
-            q_t, sigma_sq, gamma_risk=self.gamma_risk, kappa_arrival=self.kappa_arrival
-        )
-        liq_rebate = max(0.0, half_spread_0 - half_spread)
-        self.last_inventory_q = q_t
-        self.last_reservation_skew = skew
-        self.last_half_spread = half_spread
-        self.last_liquidity_rebate = liq_rebate
-
-        k0 = float(self.keep_ratio)
-        if q_t < 0.0:
-            # Below target inventory (excess VRAM headroom): relax admission smoothly up to min(0.55, 3*k0)
-            bonus = -0.35 * q_t * math.tanh(half_spread_0) - skew + 0.12 * liq_rebate
-            k_dyn = max(k0, min(min(0.55, 3.0 * k0), k0 + bonus))
-        else:
-            # At/above target inventory: Almgren-Chriss convex carrying skew + reservation skew
-            q_ac = (math.sinh(2.0 * q_t) / math.sinh(2.0)) if q_t > 0.0 else 0.0
-            carry_skew = skew + 0.35 * k0 * q_ac
-            k_dyn = max(max(0.08, 0.65 * k0), min(k0, k0 - carry_skew + 0.12 * liq_rebate))
-            if self.max_h2o_tokens > 0 and seq_len > 0:
-                k_dyn = min(k_dyn, float(self.max_h2o_tokens) / float(seq_len))
-        self.last_keep_ratio = float(k_dyn)
-        return self.last_keep_ratio
-
-    def _update_drift_and_microstructure(self, feat: torch.Tensor, min_dev_floor: float = 0.04) -> float:
-        """Updates spherical EMA centroid, directional VPIN toxicity, and Hawkes arrival `kappa_t`."""
-        feat_cpu = F.normalize(feat.detach().to(device="cpu", dtype=torch.float32).flatten(), p=2.0, dim=0, eps=1e-8)
-        if self.ema_centroid is None or self.ema_centroid.shape != feat_cpu.shape or self.ema_centroid.device.type != "cpu":
-            self.ema_centroid = feat_cpu.clone()
-            self.ema_signed_drift = None
-            self.ema_abs_step = 0.0
-            self.last_z_score = 0.0
-            self.last_vpin = 0.0
-            self.last_kappa_t = self.kappa_arrival
-            return self.beta_stationary
-
-        delta_vec = feat_cpu - self.ema_centroid
-        diff = float(torch.linalg.vector_norm(delta_vec, ord=2).item())
-        z_score = diff / max(self.ema_dev, 1e-4)
-        self.last_z_score = z_score
-
-        if self.ema_signed_drift is None or self.ema_signed_drift.shape != delta_vec.shape:
-            self.ema_signed_drift = delta_vec.clone()
-            self.ema_abs_step = max(diff, 1e-6)
-        else:
-            self.ema_signed_drift = (
-                (1.0 - self.ema_alpha) * self.ema_signed_drift + self.ema_alpha * delta_vec
-            )
-            self.ema_abs_step = (1.0 - self.ema_alpha) * self.ema_abs_step + self.ema_alpha * diff
-
-        vpin_t = float(torch.linalg.vector_norm(self.ema_signed_drift, ord=2).item()) / max(
-            self.ema_abs_step, 1e-6
-        )
-        self.last_vpin = min(1.0, vpin_t)
-
-        # Hawkes (1971) self-exciting arrival intensity kappa_t driven by VPIN-weighted shock
-        shock_t = min(3.0, max(0.0, z_score - 1.0)) * max(0.25, self.last_vpin)
-        self.last_kappa_t = (
-            self.kappa_arrival
-            + (self.last_kappa_t - self.kappa_arrival) * math.exp(-self.hawkes_beta)
-            + self.hawkes_alpha * shock_t
-        )
-
-        # Update running EMA centroid and volatility
-        self.ema_centroid = F.normalize(
-            (1.0 - self.ema_alpha) * self.ema_centroid + self.ema_alpha * feat_cpu,
-            p=2.0,
-            dim=0,
-            eps=1e-8,
-        )
-        self.ema_dev = (1.0 - self.ema_alpha) * self.ema_dev + self.ema_alpha * max(diff, min_dev_floor)
-
-        is_toxic_shift = (z_score > self.shift_z_threshold) and (
-            self.last_vpin >= self.vpin_threshold or z_score > 2.2 * self.shift_z_threshold
-        )
-        if is_toxic_shift:
-            self.shift_events += 1
-            return self.beta_shift
-        return self.beta_stationary
-
-    @torch.no_grad()
-    def observe_and_query(
-        self,
-        proj_energy: torch.Tensor,
-        seq_len: int,
-    ) -> Tuple[float, float, int]:
-        """
-        Observes normalized query-subspace projection energy `proj_energy` (`[r]` or `[H, r]`)
-        and returns `(beta_t, keep_ratio_t, s_budget)`.
-        """
-        if not self.enable_hmm_decay:
-            self.last_beta_t = 1.0
-            k_dyn = self.compute_dynamic_keep_ratio(seq_len)
-            return 1.0, k_dyn, self.s_budget
-
-        feat = F.normalize(proj_energy.detach().float().flatten(), p=2.0, dim=0, eps=1e-8)
-        was_init = self.ema_centroid is not None and self.ema_centroid.shape == feat.shape
-        beta_t = self._update_drift_and_microstructure(feat, min_dev_floor=0.04)
-        self.last_beta_t = beta_t
-        k_dyn = self.compute_dynamic_keep_ratio(seq_len)
-        if was_init:
-            self.step_history.append(
-                {
-                    "seq_len": float(seq_len),
-                    "z_score": float(self.last_z_score),
-                    "vpin": float(self.last_vpin),
-                    "kappa_t": float(self.last_kappa_t),
-                    "beta_t": float(beta_t),
-                    "keep_ratio_t": float(k_dyn),
-                }
-            )
-        return beta_t, k_dyn, self.s_budget
-
-
-# Backward-compatible alias for legacy callers and unit tests
-HMMTopicShiftController = OnlineRegimeChangeController
 
 
 # ============================================================================
@@ -1169,14 +600,18 @@ class StoikovKVCache(DynamicCache):
             for l_idx in range(self.num_layers)
         ]
 
-        # Byte telemetry
-        self.fp16_bytes: int = 0
-        self.compressed_bytes: int = 0
-        self.physical_resident_bytes: int = 0
+        # Byte telemetry (computed lazily on demand via `_ensure_telemetry_fresh`)
+        self._telemetry_dirty: bool = False
+        self._fp16_bytes: int = 0
+        self._compressed_bytes: int = 0
+        self._physical_resident_bytes: int = 0
+        self._raw_tensor_bytes: int = 0
+        self._raw_fp16_tensor_bytes: int = 0
+        self._dictionary_bytes: int = 0
         self.bytes_read_last_step: int = 0
         self.cumulative_bytes_read: int = 0
         self._layer_bytes_read: List[int] = [0 for _ in range(self.num_layers)]
-        self.per_tier_token_counts: Dict[str, int] = {
+        self._per_tier_token_counts: Dict[str, int] = {
             "local_window_fp16": 0,
             "retrieval_fp16": 0,
             "peaked_h2o_fp16": 0,
@@ -2632,26 +2067,67 @@ class StoikovKVCache(DynamicCache):
                 bytes_read += int(bsz * n_kv * t_atlas * 2 * d_head * 2)
         return k_out, v_out, bytes_read
 
+    def _ensure_telemetry_fresh(self) -> None:
+        if self._telemetry_dirty:
+            self._refresh_telemetry()
+
+    @property
+    def fp16_bytes(self) -> int:
+        self._ensure_telemetry_fresh()
+        return self._fp16_bytes
+
+    @property
+    def compressed_bytes(self) -> int:
+        self._ensure_telemetry_fresh()
+        return self._compressed_bytes
+
+    @property
+    def physical_resident_bytes(self) -> int:
+        self._ensure_telemetry_fresh()
+        return self._physical_resident_bytes
+
+    @property
+    def raw_tensor_bytes(self) -> int:
+        self._ensure_telemetry_fresh()
+        return self._raw_tensor_bytes
+
+    @property
+    def raw_fp16_tensor_bytes(self) -> int:
+        self._ensure_telemetry_fresh()
+        return self._raw_fp16_tensor_bytes
+
+    @property
+    def dictionary_bytes(self) -> int:
+        self._ensure_telemetry_fresh()
+        return self._dictionary_bytes
+
+    @property
+    def per_tier_token_counts(self) -> Dict[str, int]:
+        self._ensure_telemetry_fresh()
+        return self._per_tier_token_counts
+
     @torch.no_grad()
     def _refresh_telemetry(self) -> None:
         """Recomputes exact physical byte telemetry and per-tier token counts across all layers."""
+        self._telemetry_dirty = False
         total_seq = self.get_seq_length(0)
         if total_seq == 0 or self._local_k[0] is None:
-            self.fp16_bytes = 0
-            self.compressed_bytes = 0
-            self.physical_resident_bytes = 0
-            self.raw_tensor_bytes = 0
-            self.raw_fp16_tensor_bytes = 0
+            self._fp16_bytes = 0
+            self._compressed_bytes = 0
+            self._physical_resident_bytes = 0
+            self._raw_tensor_bytes = 0
+            self._raw_fp16_tensor_bytes = 0
+            self._dictionary_bytes = 0
             self.bytes_read_last_step = 0
-            for k in self.per_tier_token_counts:
-                self.per_tier_token_counts[k] = 0
+            for k in self._per_tier_token_counts:
+                self._per_tier_token_counts[k] = 0
             return
 
         bsz = int(self._local_k[0].shape[0])
         elem_sz = int(self._local_k[0].element_size())
         vec_fp16_bytes = 2 * self.head_dim * 2  # K and V in FP16: 2 * d_head * 2 bytes
-        self.fp16_bytes = int(bsz * self.num_layers * self.num_kv_heads * total_seq * vec_fp16_bytes)
-        self.raw_fp16_tensor_bytes = int(
+        self._fp16_bytes = int(bsz * self.num_layers * self.num_kv_heads * total_seq * vec_fp16_bytes)
+        self._raw_fp16_tensor_bytes = int(
             bsz * self.num_layers * self.num_kv_heads * total_seq * 2 * self.head_dim * elem_sz
         )
 
@@ -2795,15 +2271,15 @@ class StoikovKVCache(DynamicCache):
             if self.codec is not None and hasattr(self.codec, "W_ridge"):
                 w_t = self.codec.W_ridge
                 per_layer += int(w_t[0].numel() * w_t.element_size())
-            self.dictionary_bytes = int(per_layer * len(lex_layers))
+            self._dictionary_bytes = int(per_layer * len(lex_layers))
         else:
-            self.dictionary_bytes = 0
+            self._dictionary_bytes = 0
 
-        self.compressed_bytes = comp_bytes
-        self.physical_resident_bytes = phys_fp16_equiv_bytes
-        self.raw_tensor_bytes = raw_bytes
+        self._compressed_bytes = comp_bytes
+        self._physical_resident_bytes = phys_fp16_equiv_bytes
+        self._raw_tensor_bytes = raw_bytes
         self.bytes_read_last_step = int(sum(self._layer_bytes_read))
-        self.per_tier_token_counts = {
+        self._per_tier_token_counts = {
             "local_window_fp16": cnt_local,
             "retrieval_fp16": cnt_ret,
             "peaked_h2o_fp16": cnt_h2o,
@@ -3166,7 +2642,8 @@ class StoikovKVCache(DynamicCache):
             self._layer_bytes_read[layer_idx] = bytes_read
             self.cumulative_bytes_read += bytes_read
             if layer_idx == self.num_layers - 1:
-                self._refresh_telemetry()
+                self.bytes_read_last_step = int(sum(self._layer_bytes_read))
+                self._telemetry_dirty = True
             return key_states, value_states
 
         k_out, v_out, bytes_read = self._materialize_layer_kv(
@@ -3185,8 +2662,7 @@ class StoikovKVCache(DynamicCache):
         self.cumulative_bytes_read += bytes_read
         if layer_idx == self.num_layers - 1:
             self.bytes_read_last_step = int(sum(self._layer_bytes_read))
-            if q_len > 1:
-                self._refresh_telemetry()
+            self._telemetry_dirty = True
 
         return k_out, v_out
 
@@ -3344,7 +2820,7 @@ class StoikovKVCache(DynamicCache):
                 self.key_cache[l_idx] = k_out
                 self.value_cache[l_idx] = v_out
 
-        self._refresh_telemetry()
+        self._telemetry_dirty = True
 
     def get_telemetry_summary(self) -> Dict[str, Any]:
         """Returns a dictionary of memory and routing telemetry metrics."""

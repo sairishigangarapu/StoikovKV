@@ -1,6 +1,6 @@
 cache:
-  n_b: 128
-  keep_ratio: 0.10
+  n_b: 64
+  keep_ratio: 0.15
   s_budget: 16
   policy_mode: "hybrid"
   enable_hmm_decay: true

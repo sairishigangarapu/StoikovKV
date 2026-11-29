@@ -540,6 +540,119 @@ class ElasticLexicoCodec:
         q_values = quantize_sorted_atoms(y_sorted.to(device=X.device), validate_finite=validate_finite)
         return indices_int16, q_values
 
+    @torch.no_grad()
+    def speculative_encode(
+        self,
+        X: torch.Tensor,
+        layer_idx: int = 0,
+        s: int = 16,
+        lambda1: float = 0.04,
+        residual_threshold: float = 0.45,
+        norm_rescale: bool = True,
+        validate_finite: bool = True,
+    ) -> Tuple[torch.Tensor, QuantizedInt8Values, Dict[str, float]]:
+        """
+        Speculative Two-Stage Sparse Encoder with Exact Residual Gating:
+          1. Speculatively encodes all tokens in 1 GEMM via preconditioned ridge + soft-thresholding
+             and exact scalar projection (zero `s x s` Gram / Cholesky FLOPs).
+          2. Evaluates exact relative residual `e_i = ||x_i - x_hat_i||_2 / ||x_i||_2`.
+          3. Tokens meeting `e_i <= residual_threshold` exit immediately; ONLY hard residual tokens
+             (`e_i > residual_threshold`) execute batched `s x s` Cholesky least-squares refit on
+             their selected support (hardware-adaptive FP64 on CUDA/ROCm, FP32 on Apple MPS/CPU),
+             re-sorting by descending `|c|` to preserve Matryoshka nested prefix ordering.
+
+        Guarantees >= 1-step ridge fidelity while eliminating redundant Cholesky solves on easy tokens.
+        """
+        self._validate_encode_inputs(X, layer_idx=layer_idx, s=s, validate_finite=validate_finite)
+        orig_shape = X.shape
+        x_flat = X.reshape(-1, self.head_dim).to(device=self.device, dtype=torch.float32)
+        n_vecs = int(x_flat.shape[0])
+
+        if (
+            hasattr(self, "_W_ridge_T_fp32")
+            and self._W_ridge_T_fp32.device == x_flat.device
+            and tuple(self._W_ridge_T_fp32.shape) == (self.num_layers, self.head_dim, self.n_atoms)
+        ):
+            w_ridge_t = self._W_ridge_T_fp32[layer_idx]
+        else:
+            w_ridge_t = self.W_ridge[layer_idx].T.to(device=x_flat.device, dtype=torch.float32)
+
+        x_norm = torch.norm(x_flat, p=2, dim=-1, keepdim=True)
+        is_zero_vec = x_norm <= 1e-8
+        frame_scale = float(self.n_atoms) / float(self.head_dim)
+        x_scaled = torch.where(
+            is_zero_vec,
+            torch.zeros_like(x_flat),
+            (x_flat / x_norm.clamp(min=1e-8)) * frame_scale,
+        )
+
+        # Stage 1: Speculative 1-step ridge support + optimal scalar projection
+        Z = torch.matmul(x_scaled, w_ridge_t)
+        Y = torch.sign(Z) * torch.relu(Z.abs() - float(lambda1))
+        all_zero_non_trivial = (Y.abs().amax(dim=-1, keepdim=True) <= 1e-8) & (~is_zero_vec)
+        Y = torch.where(all_zero_non_trivial, Z, Y)
+
+        _, top_indices = torch.topk(Y.abs(), k=s, dim=-1, largest=True, sorted=True)
+        y_spec = torch.gather(Y, dim=-1, index=top_indices)
+        y_spec = torch.where(is_zero_vec, torch.zeros_like(y_spec), y_spec)
+
+        x_raw = self._raw_reconstruct(top_indices, y_spec, layer_idx=layer_idx)
+        raw_norm_sq = (x_raw * x_raw).sum(dim=-1, keepdim=True)
+        dot_xr = (x_flat * x_raw).sum(dim=-1, keepdim=True)
+        alpha_opt = torch.where(
+            is_zero_vec | (raw_norm_sq <= 1e-12),
+            torch.zeros_like(dot_xr),
+            dot_xr / raw_norm_sq.clamp(min=1e-12),
+        )
+        y_out = y_spec * alpha_opt
+        x_hat_spec = x_raw * alpha_opt
+
+        # Stage 2: Exact relative residual gate
+        rel_err = torch.norm(x_flat - x_hat_spec, p=2, dim=-1) / x_norm.squeeze(-1).clamp(min=1e-8)
+        hard_mask = (~is_zero_vec.squeeze(-1)) & (rel_err > float(residual_threshold))
+        hard_idx = torch.nonzero(hard_mask, as_tuple=False).squeeze(-1)
+        n_refined = int(hard_idx.numel())
+
+        # Stage 3: Selective support Cholesky LS refit ONLY for hard residual tokens
+        if n_refined > 0:
+            # MPS lacks native FP64; use FP64 on CUDA/CPU for ill-conditioned Gram matrices, FP32 on MPS
+            solve_dtype = torch.float32 if x_flat.device.type == "mps" else torch.float64
+            D_l_t = self.D[layer_idx].T.contiguous().to(device=x_flat.device, dtype=solve_dtype)
+            sub_idx = top_indices[hard_idx]  # [M_hard, s]
+            D_sub_t = F.embedding(sub_idx, D_l_t)  # [M_hard, s, d]
+            D_sub = D_sub_t.transpose(1, 2)  # [M_hard, d, s]
+            gram = torch.bmm(D_sub_t, D_sub)  # [M_hard, s, s]
+            eye = torch.eye(s, device=x_flat.device, dtype=solve_dtype).unsqueeze(0)
+            rhs = torch.bmm(D_sub_t, x_flat[hard_idx].to(solve_dtype).unsqueeze(-1))  # [M_hard, s, 1]
+            c_ref = torch.linalg.solve(gram + 1e-4 * eye, rhs).squeeze(-1).to(torch.float32)  # [M_hard, s]
+
+            # Re-sort refined support by descending |c| so Matryoshka m-atom prefix stays optimal
+            order = torch.argsort(c_ref.abs(), dim=-1, descending=True)
+            top_indices[hard_idx] = torch.gather(sub_idx, dim=-1, index=order)
+            y_out[hard_idx] = torch.gather(c_ref, dim=-1, index=order)
+
+        if norm_rescale:
+            x_final = self._raw_reconstruct(top_indices, y_out, layer_idx=layer_idx)
+            fin_norm = torch.norm(x_final, p=2, dim=-1, keepdim=True)
+            scale = torch.where(
+                is_zero_vec | (fin_norm <= 1e-8),
+                torch.zeros_like(x_norm),
+                x_norm / fin_norm.clamp(min=1e-8),
+            )
+            y_out = y_out * scale
+
+        out_shape_idx = orig_shape[:-1] + (s,)
+        indices_int16 = top_indices.reshape(out_shape_idx).to(dtype=torch.int16, device=X.device)
+        q_values = quantize_sorted_atoms(
+            y_out.reshape(out_shape_idx).to(device=X.device), validate_finite=validate_finite
+        )
+        accept_rate = float(n_vecs - n_refined) / float(max(1, n_vecs))
+        return indices_int16, q_values, {
+            "speculative_accept_rate": accept_rate,
+            "refined_count": float(n_refined),
+            "total_count": float(n_vecs),
+        }
+
     def omp_encode(
         self,
         X: torch.Tensor,

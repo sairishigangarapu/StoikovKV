@@ -283,3 +283,55 @@ Evaluated after adding unified shared-storage decode slabs (`_bind_unified_slab`
 | **Standalone H2O** | `53.05` | `18.85` | `71.25 MB` | `82.0%` | `0.9784` |
 | **Standalone Lexico** | `38.99` | `25.65` | `86.96 MB` | `78.0%` | **`0.9960`** |
 | **StoikovKV Hybrid** | `36.04` | `27.75` | **`88.82 MB`** | **`77.6%`** | **`0.9837`** |
+
+---
+
+## 10. Nov 29, 2026 Full Unspoofed Verbose Benchmark Audit (`v0.2.0` Post-Refactor)
+
+Executed sequentially on **`NVIDIA GeForce RTX 4060 Laptop GPU` (`8 GB` VRAM, `CUDA 13.0`, `Triton 3.7.0`, `bitsandbytes 0.50.2`, `13.9–15.4 W` battery power state during this run)** after lazy-on-read telemetry (`0.00 ms` hot-path monitoring), `O(1)` bounded controller history, `13`-preset laptop-to-datacenter hardware engine, `ElasticLexicoCodec.speculative_encode`, and `55/55` automated tests:
+
+### 10.1 Real `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4, 100% CUDA GPU — `339/339` Real Weight Tensors)
+
+#### A. 4-Way Unseen Vault Passkey NIAH (`73918`, 4 Depths) + 2K / 4K Steady-State Decode (`qwen7b_nf4_verbose_results.json`)
+| Policy (`Qwen2.5-7B-Instruct` NF4) | 4-Depth NIAH (`73918`) | `2K` KV (`2,112` tok) | `4K` KV (`4,160` tok) | `2K` Decode (`tok/s`) | `4K` Decode (`tok/s`) |
+|---|---:|---:|---:|---:|---:|
+| **Full FP16** | **4/4 (100.0%)** | `115.50 MB` (`0.0%` saved) | `227.50 MB` (`0.0%` saved) | `19.99` (`50.02 ms/tok`) | `19.96` (`50.10 ms/tok`) |
+| **Standalone H2O** | `0/4` (**0.0% FAIL**) | `20.78 MB` (`82.01%` saved) | `37.62 MB` (`83.46%` saved) | `17.21` (`58.09 ms/tok`) | `20.41` (`49.00 ms/tok`) |
+| **Standalone Lexico** | `0/4` (**0.0% FAIL**) | `25.38 MB` (`78.03%` saved) | `47.25 MB` (`79.23%` saved) | `12.67` (`78.93 ms/tok`) | `17.10` (`58.47 ms/tok`) |
+| **StoikovKV Hybrid** | **4/4 (100.0% PASS)** | **`26.21 MB` (`77.30%` saved)** | **`38.58 MB` (`83.04%` saved, `5.90×`)** | `15.83` (`63.15 ms/tok`) | `14.89` (`67.18 ms/tok`) |
+
+#### B. End-to-End 7B PoC (`benchmarks/bench_poc_7b_and_inkling.py`, 3-Depth NIAH + LongNeedle + Topic Shift + `3K` Decode)
+| Policy (`Qwen2.5-7B-Instruct` NF4) | NIAH (`Early/Mid/Late`) | LongNeedle | Decode (`tok/s`) | Latency (`ms/tok`) | Physical KV (`MB`) | KV Savings |
+|---|---|---|---:|---:|---:|---:|
+| **Full FP16** | **3/3 (100.0%)** | `True` | `19.96` | `50.09` | `168.16 MB` | `0.0%` |
+| **Standalone H2O** | `1/3` (`33.3%`) | `False` | `22.70` | `44.05` | `28.71 MB` | `82.9%` |
+| **Standalone Lexico** | `2/3` (`66.7%`) | `True` | `16.92` | `59.11` | `35.66 MB` | `78.8%` |
+| **StoikovKV Hybrid** | **3/3 (100.0%)** | **`True`** (`Turn2Hit=True`, `VPIN=0.740`) | **`18.60`** (`93.2%` FP16) | `53.77` | **`35.33 MB`** | **`79.0%` (`4.76×`)** |
+
+### 10.2 Real-Weights `Inkling-2-Mini` (`24 → 48` Looped GQA, `384` KV Heads/Token, `0.87 GB` VRAM)
+
+#### A. Non-Speculative 2K Context Compression (`bench_poc_7b_and_inkling.py`) + `MeMo` KG2KV
+| Policy (`Inkling-2-Mini` 48L, `ctx=2,048`) | Decode (`tok/s`) | Latency (`ms/tok`) | Physical KV (`MB`) | KV Savings | Logit Cosine vs. FP16 |
+|---|---:|---:|---:|---:|---:|
+| **Full FP16** | `21.57` | `46.36` | `395.81 MB` | `0.0%` | `1.0000` |
+| **Standalone H2O** | `24.04` | `41.60` | `71.25 MB` | `82.0%` | `0.9784` |
+| **Standalone Lexico** | `15.83` | `63.16` | `86.96 MB` | `78.0%` | **`0.9960`** |
+| **StoikovKV Hybrid** | `17.20` | `58.15` | **`88.82 MB`** | **`77.6%` (`4.46×`)** | **`0.9837`** |
+- **`Inkling-MTP-3L` + `MeMo` Bidirectional KG2KV:** Forward tokens `378` → Consolidated `792` tokens; Inverse `Port 8443` entity surfaced = **`True`**.
+
+#### B. Pre-Loop Matryoshka Self-Speculative Code Generation (`inkling_verbose_spec_results.json`, `γ = 6`)
+| Benchmark Track (`Inkling-2-Mini` 48L) | Full FP16 | StoikovKV + Matryoshka | Speedup | KV Savings | Target Accept $\alpha$ |
+|---|---:|---:|---:|---:|---:|
+| **Code Gen (`160` tok, `13.9W` battery power)** | `38.53 tok/s` (`25.95 ms/tok`) | **`92.41 tok/s` (`10.82 ms/tok`)** | **`2.40×`** (`−58.3%` lat) | **`40.05%`** (`21.25` vs `35.25 MB`) | **`100.0%`** |
+| **Code Gen (`160` tok, AC TDP — CLI / Next.js UI)** | `71.68` / `72.89 tok/s` | **`180.99` / `240.36 tok/s`** | **`2.53×` / `3.30×`** | **`49.26%`** (CLI) | **`100.0%`** |
+| **OOD Unseen Filler (`785`-tok prompt, 8 GB Ridge Bridge)** | `34.51 tok/s` (`28.98 ms/tok`) | `17.69 tok/s` (`56.54 ms/tok`) | `0.51×` *(OOD caveat)* | **`65.16%`** (`57.22` vs `167.81 MB`) | `10.99%` *(requires full 32 GB+ NVFP4 MoE for OOD draft)* |
+
+### 10.3 Live Triton Kernels, Speculative Two-Stage Encoding & Core Verbose Suites (Nov 29, 2026)
+- **Live Triton GPU Kernels (`sm_89`):** Fused 3D KV Materialize (`4K, H=8`): `3.230 ms → 0.201 ms` (**`16.09×`**, `max_err = 0.0e+00`); 64-tok Batch-Deferred Write Probe: `15.327 ms → 0.060 ms` (**`254.04×`**).
+- **Speculative Two-Stage Sparse Encoding (`ElasticLexicoCodec.speculative_encode`, `s=16`, `thr=0.45`):**
+  - Random-dictionary mixed batch (`256` vectors): `1`-step cosine `0.8121` → **`0.8238`** (`0.8624` at `thr=0.30`), **`49.6%`** speculative early exit (**`1.56×` faster** than full LS refit: `11.18 ms` vs `17.39 ms`).
+  - Real `Inkling-2-Mini` calibrated dictionary (`512` vectors): `1`-step cosine `0.8131` → **`0.8205`**, **`50.0%`** early exit (`256/512` vectors skip Cholesky).
+- **`bench_calibration_codec.py`:** `s=16` (`50 B/vec`): 1-Step `1.274 ms` (`cos=0.8103`) vs OMP `10.458 ms` (**`8.21×` faster**) vs FISTA `15.577 ms` (**`12.23×` faster**); `s=32`: `1.314 ms` vs OMP `31.303 ms` (**`23.82×` faster**); Hybrid Passkey Top-1 **`100.0%`** (Held-Out `100.0%`, `LogitCos=0.9998`) vs Unprotected `0.0%`.
+- **`bench_cache_ablation.py` (`2,000`-tok Multi-Turn `API_PORT = 8443` + CSS Shift):** `StoikovKV Hybrid` (`19.8%` KV, `+Dict 20.4%`): **`100.0%`** Needle, `0.9824` CSS CosSim, **`54.2%`** Turn-2 H2O Freshness (vs SnapKV `50.0%`, Lexico `50.0%`, KIVI-2bit `0.0%`); Matryoshka `m ∈ {2,4,8,12}`: `1.0000` accept (`4.00/4`).
+- **`bench_hikvp_atlas.py` (`2K → 32K`):** Flat **`258.0 KiB`** GPU LRU cache (`0.79%` GPU/CPU ratio at `32K` tokens), **`100.0%`** recall, **`100.0%`** hit rate, `0` Draft PCIe transfers; `AtlasMemoryBank` KG2KV (`64` triples) build `71.39 ms`, 5-step RectAttn `203.31 ms`.
+- **`audit_speculative_distribution.py` (`10,000` draws, Real `Qwen2.5-1.5B`, $T=1.0$):** Analytical marginal error `0.0e+00`–`4.4e-17`; `m=4` $\alpha=0.9733$ ($\text{TVD}=0.0100 < \text{iid } 0.0128$, $p=0.4994$); `m=8` $\alpha=0.9914$ ($\text{TVD}=0.0110$, $p=0.6838$).

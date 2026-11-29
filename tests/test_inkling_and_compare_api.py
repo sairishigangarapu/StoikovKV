@@ -139,6 +139,37 @@ class TestInklingAndCompareAPI(unittest.TestCase):
         )
         self.assertIn("class AtomicMPMCRingBuffer", skv["text"])
 
+    def test_05_lazy_telemetry_and_bounded_controller_history(self) -> None:
+        from stoikov_kv.controller import OnlineRegimeChangeController
+
+        ctrl = OnlineRegimeChangeController(max_history=16)
+        for step in range(80):
+            feat = torch.randn(16)
+            ctrl.observe_and_query(feat, seq_len=64 + step)
+        self.assertLessEqual(len(ctrl.step_history), 16)
+
+        cfg = FallbackQwen2Config(
+            hidden_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=128,
+        )
+        model = FallbackQwen2ForCausalLM(cfg, device="cpu", dtype=torch.float32, seed=5).eval()
+        tok = FallbackQwen2Tokenizer(vocab_size=128)
+        art = create_mock_artifacts(model, tokenizer=tok, subspace_rank=4, dict_atoms=32)
+        cache = StoikovKVCache(model=model, artifacts=art, n_b=8, keep_ratio=0.25, s_budget=8, policy_mode="hybrid")
+
+        prompt = torch.randint(2, 64, (1, 16), dtype=torch.long)
+        with torch.inference_mode():
+            _ = model(input_ids=prompt, past_key_values=cache, use_cache=True)
+        # Telemetry must stay deferred until explicitly queried
+        self.assertTrue(cache._telemetry_dirty)
+        self.assertGreater(cache.fp16_bytes, 0)
+        self.assertFalse(cache._telemetry_dirty)
+        self.assertLess(cache.compressed_bytes, cache.fp16_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

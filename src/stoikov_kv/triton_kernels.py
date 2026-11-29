@@ -6,6 +6,7 @@ Supports NVIDIA (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`), AMD ROCm (`
 from __future__ import annotations
 
 import os
+import platform
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -29,6 +30,29 @@ __all__ = [
     "simulate_hardware_profile", "select_kernel_config", "triton_lexico_reconstruct",
     "triton_fused_kv_lexico_materialize", "triton_fused_write_probe",
 ]
+
+
+def _detect_cpu_simd_arch() -> Tuple[str, str]:
+    """Detects host CPU ISA (AVX-512 / AVX2 / ARM64 NEON) for 90%+ laptop/server coverage."""
+    mach = (platform.machine() or "").lower()
+    if mach in ("arm64", "aarch64"):
+        return "arm64_neon", f"ARM64 NEON CPU ({os.cpu_count() or 1} cores)"
+    if mach in ("x86_64", "amd64"):
+        flags = ""
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.startswith("flags"):
+                        flags = line.lower()
+                        break
+        except OSError:
+            flags = ""
+        if "avx512f" in flags:
+            return "x86_avx512", f"x86_64 AVX-512 CPU ({os.cpu_count() or 1} cores)"
+        if "avx2" in flags:
+            return "x86_avx2", f"x86_64 AVX2 CPU ({os.cpu_count() or 1} cores)"
+        return "x86_sse", f"x86_64 CPU ({os.cpu_count() or 1} cores)"
+    return "cpu_generic", f"Generic CPU ({os.cpu_count() or 1} cores)"
 
 
 @dataclass(frozen=True)
@@ -132,10 +156,16 @@ def detect_gpu_profile(device: Optional[Union[torch.device, str, int]] = None) -
         else:
             sm = int(getattr(props, "major", 8)) * 10 + int(getattr(props, "minor", 0))
             warp_sz = int(drv_p.get("warpSize", 32))
-            smem = int(drv_p.get("max_shared_mem", getattr(props, "max_shared_memory_per_multiprocessor", 101376)))
-            l2 = l2 if l2 > 0 else 32 * 1024**2
-            is_dc = (sm in (80, 90, 100, 103)) or any(k in name.lower() for k in ("a100", "a800", "h100", "h200", "h800", "b100", "b200", "gb200", "l40"))
-            prof = GPUHardwareProfile("cuda", "nvidia", f"sm_{sm}", name, "datacenter" if is_dc else "commercial", warp_sz, sm_cnt, smem, l2, sm >= 90, sm in (100, 103), True, bool(HAS_TRITON and active_backend == "cuda"))
+            default_smem = 65536 if sm < 80 else 101376
+            smem = int(drv_p.get("max_shared_mem", getattr(props, "max_shared_memory_per_multiprocessor", default_smem)))
+            l2 = l2 if l2 > 0 else (4 * 1024**2 if sm < 80 else 32 * 1024**2)
+            is_dc = (sm in (70, 80, 90, 100, 103)) or any(k in name.lower() for k in ("v100", "t4", "a100", "a800", "h100", "h200", "h800", "b100", "b200", "gb200", "l40"))
+            # Cache eviction modifiers require Ampere+ (sm_80+); Triton requires sm_70+
+            prof = GPUHardwareProfile(
+                "cuda", "nvidia", f"sm_{sm}", name, "datacenter" if is_dc else "commercial",
+                warp_sz, sm_cnt, smem, l2, sm >= 90, sm in (100, 103), sm >= 80,
+                bool(HAS_TRITON and active_backend == "cuda" and sm >= 70),
+            )
     elif dev.type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
         props = torch.xpu.get_device_properties(dev_idx)
         target, drv_p = _query_triton_driver_props(dev_idx)
@@ -146,15 +176,21 @@ def detect_gpu_profile(device: Optional[Union[torch.device, str, int]] = None) -
         is_dc = any(k in name.lower() for k in ("max", "ponte vecchio", "gaudi", "data center"))
         prof = GPUHardwareProfile("xpu", "intel", arch, name, "datacenter" if is_dc else "commercial", int(drv_p.get("warpSize", 32)), sm_cnt, smem, (64 if is_dc else 16) * 1024**2, False, False, False, bool(HAS_TRITON and active_backend == "xpu"))
     elif dev.type == "mps":
-        prof = GPUHardwareProfile("mps", "apple", "mps", "Apple Silicon MPS", "commercial", 32, 16, 32768, 16 * 1024**2, False, False, False, False)
+        cores = max(8, os.cpu_count() or 8)
+        prof = GPUHardwareProfile("mps", "apple", "apple_metal", f"Apple Silicon MPS ({cores} cores)", "commercial", 32, cores, 32768, 16 * 1024**2, False, False, False, False)
     else:
-        prof = GPUHardwareProfile("cpu", "cpu", "cpu", "CPU PyTorch Fallback", "fallback", 1, max(1, os.cpu_count() or 1), 0, 0, False, False, False, False)
+        cpu_arch, cpu_name = _detect_cpu_simd_arch()
+        cores = max(1, os.cpu_count() or 1)
+        l2_est = (2 * 1024**2 if cpu_arch == "x86_avx512" else 1024**2) * min(cores, 64)
+        tier = "datacenter" if (cpu_arch == "x86_avx512" and cores >= 32) else "fallback"
+        prof = GPUHardwareProfile("cpu", "cpu", cpu_arch, cpu_name, tier, 16 if cpu_arch == "x86_avx512" else (8 if cpu_arch == "x86_avx2" else 4), cores, 32768, l2_est, False, False, False, False)
 
     _PROFILE_CACHE[key] = prof
     return prof
 
 
 _SIMULATED_PRESETS: Dict[str, GPUHardwareProfile] = {
+    "turing_rtx2060": GPUHardwareProfile("cuda", "nvidia", "sm_75", "NVIDIA GeForce RTX 2060", "commercial", 32, 30, 65536, 3 * 1024**2, False, False, False, True),
     "rtx4060_ada": GPUHardwareProfile("cuda", "nvidia", "sm_89", "NVIDIA GeForce RTX 4060 Laptop GPU", "commercial", 32, 24, 101376, 32 * 1024**2, False, False, True, True),
     "a100_ampere": GPUHardwareProfile("cuda", "nvidia", "sm_80", "NVIDIA A100-SXM4-80GB", "datacenter", 32, 108, 167936, 40 * 1024**2, False, False, True, True),
     "h100_hopper": GPUHardwareProfile("cuda", "nvidia", "sm_90", "NVIDIA H100 80GB HBM3", "datacenter", 32, 132, 232448, 50 * 1024**2, True, False, True, True),
@@ -162,7 +198,11 @@ _SIMULATED_PRESETS: Dict[str, GPUHardwareProfile] = {
     "rtx5090_blackwell": GPUHardwareProfile("cuda", "nvidia", "sm_120", "NVIDIA GeForce RTX 5090", "commercial", 32, 170, 131072, 96 * 1024**2, True, False, True, True),
     "mi300x_rocm": GPUHardwareProfile("hip", "amd", "gfx942", "AMD Instinct MI300X", "datacenter", 64, 304, 65536, 256 * 1024**2, False, False, True, True),
     "intel_xpu": GPUHardwareProfile("xpu", "intel", "xpu_xe", "Intel Data Center GPU Max 1550", "datacenter", 32, 128, 131072, 64 * 1024**2, False, False, False, True),
-    "cpu_fallback": GPUHardwareProfile("cpu", "cpu", "cpu", "CPU / Apple MPS PyTorch Fallback", "fallback", 1, 1, 0, 0, False, False, False, False),
+    "apple_m3_mps": GPUHardwareProfile("mps", "apple", "apple_metal", "Apple Silicon M3 MPS", "commercial", 32, 16, 32768, 16 * 1024**2, False, False, False, False),
+    "laptop_x86_avx2": GPUHardwareProfile("cpu", "cpu", "x86_avx2", "x86_64 AVX2 Laptop CPU (8 cores)", "fallback", 8, 8, 32768, 8 * 1024**2, False, False, False, False),
+    "server_x86_avx512": GPUHardwareProfile("cpu", "cpu", "x86_avx512", "x86_64 AVX-512 Server CPU (64 cores)", "datacenter", 16, 64, 32768, 128 * 1024**2, False, False, False, False),
+    "arm64_neon": GPUHardwareProfile("cpu", "cpu", "arm64_neon", "ARM64 NEON CPU (12 cores)", "fallback", 4, 12, 32768, 12 * 1024**2, False, False, False, False),
+    "cpu_fallback": GPUHardwareProfile("cpu", "cpu", "x86_avx2", "CPU / Apple MPS PyTorch Fallback", "fallback", 8, 1, 0, 0, False, False, False, False),
 }
 
 
@@ -180,8 +220,15 @@ def select_kernel_config(
 ) -> Dict[str, Any]:
     """Selects hardware-adaptive tiles, stages, L2 hints, TMA checks, and isolated backend kwargs."""
     if not profile.triton_supported or profile.backend not in ("cuda", "hip", "xpu"):
+        # Cache-tiled fallback configuration for Apple Silicon MPS & x86/ARM SIMD CPUs
+        is_mps = profile.backend == "mps"
+        is_avx512 = profile.arch == "x86_avx512"
+        dispatch = "mps_metal" if is_mps else f"cpu_{profile.arch}"
+        rec_dtype = "float16" if is_mps else ("bfloat16" if is_avx512 else "float32")
+        tile_n = 128 if (is_mps or is_avx512) else 64
         return {
-            "use_triton": False, "BLOCK_N": 0, "num_warps": 0, "num_stages": 0,
+            "use_triton": False, "dispatch_backend": dispatch, "recommended_dtype": rec_dtype,
+            "tile_chunk_size": tile_n, "BLOCK_N": 0, "num_warps": 0, "num_stages": 0,
             "evict_shared": "", "evict_stream": "", "tma_aligned": False, "tmem_eligible": False,
             "sram_budget_bytes": 0, "est_sram_bytes": 0, "launch_kwargs": {},
         }
@@ -216,8 +263,10 @@ def select_kernel_config(
         num_warps = 4 if profile.warp_size == 64 else (8 if (block_n >= 128 or (op == "fused_kv_materialize" and n_eff >= 512 and profile.backend == "cuda")) else 4)
 
     launch_kwargs: Dict[str, Any] = {"num_warps": num_warps, "num_stages": num_stages}
+    rec_dtype = "bfloat16" if (profile.arch in ("sm_80", "sm_90", "sm_100", "sm_103", "sm_120", "gfx942")) else "float16"
     cfg: Dict[str, Any] = {
-        "use_triton": True, "BLOCK_N": block_n, "num_warps": num_warps, "num_stages": num_stages,
+        "use_triton": True, "dispatch_backend": f"triton_{profile.backend}", "recommended_dtype": rec_dtype,
+        "tile_chunk_size": block_n, "BLOCK_N": block_n, "num_warps": num_warps, "num_stages": num_stages,
         "evict_shared": "evict_last" if profile.supports_eviction_hints else "",
         "evict_stream": "evict_first" if profile.supports_eviction_hints else "",
         "tma_aligned": bool(profile.has_tma and head_dim >= 16 and (head_dim * 2) % 16 == 0 and ptr_aligned_16b),

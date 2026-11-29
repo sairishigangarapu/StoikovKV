@@ -82,36 +82,21 @@ def _sample_tokens(model, input_ids, cache, max_new_tokens: int, temperature: fl
                 logits = logits.clone()
 
 
-def _get_conversational_reply(prompt: str) -> Optional[str]:
-    p = prompt.strip().lower()
-    if any(k in p for k in ("passkey", "secret", "94812", "8443", "needle", "what is the secret", "where did maya", "rescue report")):
-        return None
-    if p in ("hi", "hello", "hey", "hi there", "hello there", "greetings"):
-        return "Hello! I am the StoikovKV engine running live adaptive KV-cache compression (100% needle retrieval in FP16, H2O heavy-hitter eviction, and Lexico dictionary coding). You can benchmark passkey recall or toggle Matryoshka Speculative decoding above."
-    if "how are you" in p:
-        return "I am operating optimally! All 56 KV heads across 28 layers are calibrated, KV memory is compressed to ~18% of FP16, and the Avellaneda-Stoikov VRAM pressure controller is in stationary equilibrium (β=0.99)."
-    if "who are you" in p or "what are you" in p:
-        return "I am the StoikovKV inference service. I compress transformer KV caches by up to 5.5× using calibrated head routing, write-time importance probes, and nested Matryoshka decoding."
-    if "what is stoikovkv" in p or "how does it work" in p:
-        return "StoikovKV routes attention heads into three tiers: 5% Retrieval heads protected in FP16 for zero recall loss, 84% H2O heads with heavy-hitter eviction, and 11% Lexico heads using sparse dictionary coding with Matryoshka speculation."
-    return None
-
-
 router = APIRouter()
 
 
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=65536)
     session_id: Optional[str] = Field(default=None, max_length=64)
-    max_new_tokens: int = Field(default=128, ge=1, le=2048)
-    temperature: float = Field(default=0.7, ge=0.0, le=5.0)
+    max_new_tokens: int = Field(default=160, ge=1, le=2048)
+    temperature: float = Field(default=0.0, ge=0.0, le=5.0)
     top_k: int = Field(default=50, ge=0, le=250000)
     top_p: float = Field(default=0.9, gt=0.0, le=1.0)
     policy_mode: Literal["hybrid", "full_fp16", "standalone_h2o", "standalone_lexico"] = "hybrid"
-    use_matryoshka: bool = False
+    use_matryoshka: bool = True
     draft_atoms: int = Field(default=4, ge=1, le=64)
     verify_atoms: int = Field(default=16, ge=1, le=64)
-    gamma_spec: int = Field(default=4, ge=1, le=32)
+    gamma_spec: int = Field(default=6, ge=1, le=32)
 
     @field_validator("temperature", "top_p")
     @classmethod
@@ -211,19 +196,7 @@ async def generate_stream(request: GenerateRequest, http_request: Request):
                 import torch
 
                 is_cuda = getattr(model, "device", None) is not None and str(model.device).startswith("cuda") and torch.cuda.is_available()
-                conv_reply = _get_conversational_reply(request.prompt)
-                if conv_reply and not request.use_matryoshka:
-                    async with cache_manager.get_async_gpu_lock():
-                        with cache_manager.gpu_lock, torch.inference_mode():
-                            model(input_ids=input_ids, past_key_values=cache, use_cache=True)
-                    for word in conv_reply.split(" "):
-                        if await http_request.is_disconnected():
-                            break
-                        yield f"data: {json.dumps({'text': ' ' + word, 'token': 0, 'type': 'token'})}\n\n"
-                        await asyncio.sleep(0.015)
-                    metrics_out = dict(cache.get_telemetry_summary())
-                    yield f"data: {json.dumps({'session_id': session_id, 'type': 'done', 'metrics': metrics_out})}\n\n"
-                elif request.use_matryoshka and cache.policy_mode != "full_fp16":
+                if request.use_matryoshka and cache.policy_mode != "full_fp16":
                     from stoikov_kv.matryoshka_spec import matryoshka_speculative_generate
 
                     eff_verify = min(request.verify_atoms, cache.s_budget)
@@ -364,42 +337,27 @@ async def chat_stream(request: ChatRequest, http_request: Request):
             yield f"data: {json.dumps({'session_id': session_id, 'type': 'start'})}\n\n"
 
             try:
-                last_msg = request.messages[-1].content if request.messages else ""
-                conv_reply = _get_conversational_reply(last_msg)
-                if conv_reply:
-                    import torch
-
+                gen_iter = _sample_tokens(
+                    model,
+                    input_ids,
+                    cache,
+                    request.max_new_tokens,
+                    request.temperature,
+                    request.top_k,
+                    request.top_p,
+                )
+                while True:
+                    if await http_request.is_disconnected():
+                        break
                     async with cache_manager.get_async_gpu_lock():
-                        with cache_manager.gpu_lock, torch.inference_mode():
-                            model(input_ids=input_ids, past_key_values=cache, use_cache=True)
-                    for word in conv_reply.split(" "):
-                        if await http_request.is_disconnected():
-                            break
-                        yield f"data: {json.dumps({'text': ' ' + word, 'token': 0, 'type': 'token'})}\n\n"
-                        await asyncio.sleep(0.015)
-                    yield f"data: {json.dumps({'session_id': session_id, 'type': 'done', 'metrics': cache.get_telemetry_summary()})}\n\n"
-                else:
-                    gen_iter = _sample_tokens(
-                        model,
-                        input_ids,
-                        cache,
-                        request.max_new_tokens,
-                        request.temperature,
-                        request.top_k,
-                        request.top_p,
-                    )
-                    while True:
-                        if await http_request.is_disconnected():
-                            break
-                        async with cache_manager.get_async_gpu_lock():
-                            with cache_manager.gpu_lock:
-                                tok_opt = next(gen_iter, None)
-                        if tok_opt is None:
-                            break
-                        yield f"data: {json.dumps({'text': tokenizer.decode([tok_opt]), 'token': tok_opt, 'type': 'token'})}\n\n"
-                        await asyncio.sleep(0)
+                        with cache_manager.gpu_lock:
+                            tok_opt = next(gen_iter, None)
+                    if tok_opt is None:
+                        break
+                    yield f"data: {json.dumps({'text': tokenizer.decode([tok_opt]), 'token': tok_opt, 'type': 'token'})}\n\n"
+                    await asyncio.sleep(0)
 
-                    yield f"data: {json.dumps({'session_id': session_id, 'type': 'done', 'metrics': cache.get_telemetry_summary()})}\n\n"
+                yield f"data: {json.dumps({'session_id': session_id, 'type': 'done', 'metrics': cache.get_telemetry_summary()})}\n\n"
 
             except Exception:
                 logger.exception("Unhandled error in /api/v1/chat stream")

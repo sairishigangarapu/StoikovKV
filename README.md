@@ -2,9 +2,10 @@
 
 **StoikovKV** is a hybrid KV-cache compression, closed-loop inventory control, and hierarchical offloading engine for Grouped-Query Attention (GQA) language models. It combines FlashAttention/SDPA-compatible write-time query-subspace probing (`output_attentions=False`), per-head role routing, fused Triton sparse dictionary decoding (+ RoPE), Avellaneda–Stoikov (2008) inventory/volatility control, 3-level CPU-offloaded `HiKVP`/`AtlasKV` retrieval, and Matryoshka self-speculative decoding.
 
-> **🏛️ System Architecture, Evolution & Benchmark Documentation:**
-> - **[`docs/SYSTEM_ARCHITECTURE_AND_EVOLUTION.md`](./docs/SYSTEM_ARCHITECTURE_AND_EVOLUTION.md)** — Complete end-to-end topological architecture, subsystem derivations, defense-in-depth security model, 7-phase project evolution, and master benchmark tables.
-> - **[`docs/benchmarks/01_BENCHMARK_NUMBERS.md`](./docs/benchmarks/01_BENCHMARK_NUMBERS.md)** — Complete measured numbers across calibration, multi-arch fused Triton kernels (`7.57x` 3D KV materialize, `288.85x` batch-deferred probe, `26.2x` 16K decode), 1-step ElasticNet vs. OMP/FISTA, 6-way equal-budget ablations, Matryoshka speculative decoding, `HiKVP`/`AtlasKV` (`MeMo` bidirectional KG2KV), 100% GPU `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4: **`36.85 tok/s`**, `79.0%` KV saved, `100%` NIAH), and 48-pass looped `Inkling-2-Mini` (`77.6%` KV saved).
+> **🏛️ System Architecture, Technical Handbook & Benchmark Documentation:**
+> - **[`docs/TECHNICAL_HANDBOOK.md`](./docs/TECHNICAL_HANDBOOK.md)** — Exhaustive mathematical, hardware roofline, Triton kernel, quantitative microstructure, and zero-trust security reference.
+> - **[`docs/SYSTEM_ARCHITECTURE_AND_EVOLUTION.md`](./docs/SYSTEM_ARCHITECTURE_AND_EVOLUTION.md)** — Complete end-to-end topological architecture, subsystem derivations, defense-in-depth security model, and project evolution.
+> - **[`docs/benchmarks/01_BENCHMARK_NUMBERS.md`](./docs/benchmarks/01_BENCHMARK_NUMBERS.md)** — Complete unspoofed measured numbers across all verbose suites: multi-arch fused Triton kernels (`16.09x` 3D KV materialize, `254.04x` batch-deferred probe, `26.2x` 16K decode), `ElasticLexicoCodec` (`1-step` + `speculative_encode`), `HiKVP`/`AtlasKV` (`MeMo` bidirectional KG2KV, flat `258 KiB` LRU across `2K→32K`), 100% GPU `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4: **`83.04%` 4K KV saved (`5.90×`)**, **`100%` NIAH** vs `0%` H2O/Lexico), and 48-pass looped `Inkling-2-Mini` (**`2.40×–3.30×` faster code gen**, **`77.6%` 2K KV saved**).
 > - **[`docs/benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md`](./docs/benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md)** — Detailed theory guide explaining **what each test means**, **how each result was produced**, and **how to interpret the metrics**.
 
 ---
@@ -87,11 +88,11 @@
 
 ## Engineering Status & Validation Summary
 
-- **Complete Unit, Multi-Arch GPU & Red-Team Security Test Coverage:** All **48 automated tests** (`pytest tests/`) pass, covering calibration, 3D fused Triton KV materialization, hardware-adaptive kernel selection (`Ada`, `Ampere`, `Hopper`, `Blackwell sm_100/sm_120`, `ROCm MI300X`, `Intel XPU`), quantitative microstructure control (`Avellaneda–Stoikov`, `Hawkes`, `GLFT/Almgren–Chriss`, `VPIN`), lossless speculative rollback, `HiKVP`/`AtlasKV` (`MeMo` bidirectional KG2KV), and defense-in-depth RCE/GPU-OOB/ASGI security hardening (`_security.py`).
-- **Physical == Logical KV Memory & Zero-Cat Shared-Storage Slabs:** `StoikovKVCache` binds historical `ck/cv` and the 64-token decode slab into unified storage so 63/64 decode steps execute as `O(1)` slices with zero `torch.cat` and zero duplicate `DynamicCache` buffers.
+- **Complete Unit, 13-Preset Hardware Matrix & Red-Team Security Test Coverage:** All **55 automated tests** (`pytest tests/`) pass, covering calibration, 3D fused Triton KV materialization, 90%+ laptop-to-datacenter hardware adaptation (`x86 AVX2/AVX-512`, `ARM64 NEON`, `Apple MPS`, `Turing`, `Ada`, `Ampere`, `Hopper`, `Blackwell sm_100/sm_120`, `ROCm MI300X`, `Intel XPU`), `speculative_encode`, quantitative microstructure control (`Avellaneda–Stoikov`, `Hawkes`, `GLFT/Almgren–Chriss`, `VPIN`), lazy-on-read telemetry, lossless speculative rollback, `HiKVP`/`AtlasKV` (`MeMo` bidirectional KG2KV), and defense-in-depth RCE/GPU-OOB/ASGI security hardening (`_security.py`).
+- **Physical == Logical KV Memory & Zero-Cat Shared-Storage Slabs:** `StoikovKVCache` binds historical `ck/cv` and the 64-token decode slab into unified storage with lazy-on-read telemetry (`0.00 ms` hot-path monitoring) and `O(1)` in-slab speculative rollback.
 - **100% GPU `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4) & 48-Pass Looped `Inkling-2-Mini` Validation (8 GB RTX 4060):**
-  - `Qwen2.5-7B-Instruct` (NF4): **`36.85 tok/s`** (**`95.4%` of uncompressed FP16 `38.63 tok/s`**, up `1.91x` from `19.33 tok/s`), **`79.0%` physical KV savings** (`35.33 MB` vs `168.16 MB`), **`100.0%` NIAH** (vs `33.3%` H2O), and **`43.8%` multi-fact QA** (`3.5x` over static).
-  - `Inkling-2-Mini` (`48`-pass Looped GQA, `384` KV heads/token): **`395.81 MB -> 88.82 MB` (`77.6%` physical KV savings)** at **`36.04 tok/s`** with **`0.9837–0.9960` next-token logit cosine similarity**.
+  - `Qwen2.5-7B-Instruct` (NF4, 100% CUDA): **`83.04%` 4K physical KV savings (`5.90×` smaller: `38.58 MB` vs `227.50 MB`)** and **`4/4` (`100.0%`) unseen 4-depth vault NIAH** (vs `0/4` `0.0%` for standalone H2O and Lexico); `79.0%` savings at `3K` (`18.60 tok/s` battery / `36.85 tok/s` AC, `93.2%–95.4%` of FP16) with `3/3` NIAH and `Turn2Hit=True`.
+  - `Inkling-2-Mini` (`48`-pass Looped GQA, `384` KV heads/token): **`2.40×–3.30×` faster wall-clock code generation** (`92.41 tok/s` @ `13.9W` battery, `180.99 tok/s` CLI / `240.36 tok/s` Next.js+FastAPI @ AC TDP, `100.0%` target acceptance) and **`395.81 MB → 88.82 MB` (`77.6%` 2K KV savings)** at `0.9837` logit cosine similarity.
 
 ---
 

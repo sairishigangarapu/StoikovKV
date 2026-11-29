@@ -266,6 +266,58 @@ class TestGPUEngineQuantAndMeMo(unittest.TestCase):
         self.assertEqual(info["num_q_heads"], 4)
         self.assertEqual(info["num_kv_heads"], 2)
 
+    def test_08_broad_hardware_matrix_laptop_to_datacenter(self) -> None:
+        presets = [
+            "turing_rtx2060", "rtx4060_ada", "a100_ampere", "h100_hopper",
+            "b200_blackwell", "rtx5090_blackwell", "mi300x_rocm", "intel_xpu",
+            "apple_m3_mps", "laptop_x86_avx2", "server_x86_avx512", "arm64_neon",
+        ]
+        for p_name in presets:
+            prof = simulate_hardware_profile(p_name)
+            cfg = select_kernel_config(prof, op="lexico_reconstruct", n_vecs=1024, head_dim=128)
+            self.assertIn("dispatch_backend", cfg)
+            self.assertIn("recommended_dtype", cfg)
+            self.assertGreater(cfg["tile_chunk_size"], 0)
+            if p_name == "turing_rtx2060":
+                self.assertFalse(prof.supports_eviction_hints)
+                self.assertEqual(cfg["evict_shared"], "")
+            elif p_name == "apple_m3_mps":
+                self.assertEqual(cfg["dispatch_backend"], "mps_metal")
+                self.assertEqual(cfg["recommended_dtype"], "float16")
+            elif p_name == "server_x86_avx512":
+                self.assertEqual(cfg["dispatch_backend"], "cpu_x86_avx512")
+                self.assertEqual(cfg["recommended_dtype"], "bfloat16")
+
+    def test_09_speculative_two_stage_sparse_encoding(self) -> None:
+        from stoikov_kv.elastic_lexico import ElasticLexicoCodec
+
+        torch.manual_seed(17)
+        d_head, n_atoms, n_vecs = 32, 128, 64
+        D = torch.nn.functional.normalize(torch.randn(1, d_head, n_atoms), p=2.0, dim=1)
+        codec = ElasticLexicoCodec(D=D)
+
+        # Mix easy sparse-on-dictionary tokens and hard dense tokens
+        easy_idx = torch.randint(0, n_atoms, (n_vecs // 2, 2))
+        easy_c = torch.randn(n_vecs // 2, 2)
+        easy_x = torch.stack([(D[0, :, easy_idx[i]] @ easy_c[i]) for i in range(n_vecs // 2)], dim=0)
+        hard_x = torch.randn(n_vecs // 2, d_head)
+        X = torch.cat([easy_x, hard_x], dim=0)
+
+        idx_1step, q_1step = codec.encode(X, layer_idx=0, s=8)
+        x_1step = codec.decode(idx_1step, q_1step, layer_idx=0, active_atoms=8)
+        cos_1step = torch.nn.functional.cosine_similarity(X, x_1step, dim=-1).mean().item()
+
+        idx_spec, q_spec, stats = codec.speculative_encode(X, layer_idx=0, s=8, residual_threshold=0.45)
+        x_spec = codec.decode(idx_spec, q_spec, layer_idx=0, active_atoms=8)
+        cos_spec = torch.nn.functional.cosine_similarity(X, x_spec, dim=-1).mean().item()
+
+        self.assertGreaterEqual(cos_spec, cos_1step - 1e-4)
+        self.assertGreater(stats["speculative_accept_rate"], 0.0)
+        self.assertLessEqual(stats["speculative_accept_rate"], 1.0)
+        # Verify Matryoshka descending order preserved on quantized magnitudes
+        abs_q = q_spec.float().abs()
+        self.assertTrue(bool((abs_q[:, :-1] >= abs_q[:, 1:] - 1e-3).all().item()))
+
 
 if __name__ == "__main__":
     unittest.main()

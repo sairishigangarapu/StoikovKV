@@ -253,9 +253,11 @@ def matryoshka_speculative_generate(
         # ------------------------------------------------------------------
         # 2. Matryoshka Speculative Decoding Cycles
         # ------------------------------------------------------------------
+        dyn_gamma = int(gamma_spec)
+        max_dyn_gamma = int(gamma_spec)
         while len(generated_tokens) < max_new_tokens:
             rem_budget = max_new_tokens - len(generated_tokens)
-            cur_gamma = min(gamma_spec, rem_budget)
+            cur_gamma = min(dyn_gamma, rem_budget)
             base_cache_len = cache.get_seq_length(0)
 
             # Fast zero-stall greedy verification path when strict_rejection_sampling and not sampling
@@ -328,26 +330,27 @@ def matryoshka_speculative_generate(
 
                 accepted_per_pass_list.append(n_accepted_this_pass)
                 if not rejected:
+                    # 100% cycle acceptance: adaptively expand speculative horizon (zero quality change)
+                    dyn_gamma = min(max_dyn_gamma, dyn_gamma + 2)
                     if len(generated_tokens) < max_new_tokens:
                         bonus_tok = int(p_cpu[n_draft])
                         generated_tokens.append(bonus_tok)
                         last_token = p_argmax_gpu[n_draft : n_draft + 1].unsqueeze(0)
                     else:
                         last_token = draft_ids_fast[-1]
+                else:
+                    # Contract speculative horizon immediately on rejection to eliminate wasted drafts
+                    dyn_gamma = max(2, min(int(gamma_spec), n_accepted_this_pass + 2))
 
-                new_total_len = base_cache_len + n_accepted_this_pass + 1
-                num_kv = cache.num_kv_heads
-                d_h = cache.head_dim
-                n_l = cache.num_layers
-                for k_step in range(n_accepted_this_pass + 1):
-                    step_ctx = base_cache_len + k_step + 1
-                    standard_fp16_decode_bytes_total += n_l * num_kv * step_ctx * d_h * 4
-                approx_ratio = verify_step_bytes / max(1, n_l * num_kv * max(1, new_total_len) * d_h * 4)
-                for k_step in range(n_accepted_this_pass + 1):
-                    step_ctx = base_cache_len + k_step + 1
-                    standard_verify_decode_bytes_total += int(
-                        approx_ratio * n_l * num_kv * step_ctx * d_h * 4
-                    )
+                n_emitted = n_accepted_this_pass + 1
+                new_total_len = base_cache_len + n_emitted
+                per_tok_fp16 = cache.num_layers * cache.num_kv_heads * cache.head_dim * 4
+                # Closed-form O(1) sum of arithmetic series sum_{k=0}^{n_emitted-1} (base + k + 1)
+                ctx_sum = n_emitted * (base_cache_len + 1) + (n_emitted * (n_emitted - 1)) // 2
+                fp16_step_bytes = ctx_sum * per_tok_fp16
+                standard_fp16_decode_bytes_total += fp16_step_bytes
+                approx_ratio = verify_step_bytes / max(1, new_total_len * per_tok_fp16)
+                standard_verify_decode_bytes_total += int(approx_ratio * fp16_step_bytes)
                 if eos_id is not None and generated_tokens and generated_tokens[-1] == int(eos_id):
                     break
                 continue
@@ -372,7 +375,11 @@ def matryoshka_speculative_generate(
                 )
                 decode_bytes_read_total += int(cache.cumulative_bytes_read - bytes_before)
 
-                sup_step = recent_sup + [int(step_inp.item())] + [int(t.item()) for t in draft_ids]
+                sup_step = (
+                    None
+                    if strict_rejection_sampling
+                    else recent_sup + [int(step_inp.item())] + [int(t.item()) for t in draft_ids]
+                )
                 raw_q = _extract_logits(out_q)
                 logits_q = (
                     raw_q[:, -1, :]
@@ -383,7 +390,7 @@ def matryoshka_speculative_generate(
                     logits_q,
                     temperature=temperature,
                     top_k=top_k,
-                    suppress_ids=None if strict_rejection_sampling else sup_step,
+                    suppress_ids=sup_step,
                     strict=strict_rejection_sampling,
                 )  # [1, V]
                 if strict_rejection_sampling and do_sample and temperature > 0.0:
@@ -393,7 +400,8 @@ def matryoshka_speculative_generate(
                     cand_tok = torch.argmax(q_dist, dim=-1, keepdim=True)  # [1, 1]
                 draft_ids.append(cand_tok)
                 q_probs_list.append(q_dist[0])  # [V]
-                logits_q_list.append(logits_q[0].detach().float())
+                if not strict_rejection_sampling:
+                    logits_q_list.append(logits_q[0].detach().float())
                 step_inp = cand_tok
 
                 # Avellaneda-Stoikov confidence-spread early stop: halt speculative lookahead
@@ -443,15 +451,17 @@ def matryoshka_speculative_generate(
             )  # [1, n_draft + 1, vocab_size]
             p_probs_list: List[torch.Tensor] = []
             for j in range(n_draft):
-                sup_step_p = recent_sup + [int(verify_inp[0, j].item())] + [
-                    int(draft_ids[k].item()) for k in range(j)
-                ]
+                sup_step_p = (
+                    None
+                    if strict_rejection_sampling
+                    else recent_sup + [int(verify_inp[0, j].item())] + [int(draft_ids[k].item()) for k in range(j)]
+                )
                 p_probs_list.append(
                     _logits_to_probs(
                         logits_p_all[0, j : j + 1],
                         temperature=temperature,
                         top_k=top_k,
-                        suppress_ids=None if strict_rejection_sampling else sup_step_p,
+                        suppress_ids=sup_step_p,
                         strict=strict_rejection_sampling,
                     )[0]
                 )
