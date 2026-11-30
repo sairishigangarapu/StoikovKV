@@ -118,3 +118,22 @@ python3 benchmarks/bench_cache_ablation.py
 stoikov-kv --help
 python3 scripts/serve.py
 ```
+
+## License
+
+**Proprietary Software — All Rights Reserved**
+
+This repository is publicly available for technical inspection
+and evaluation purposes only.
+
+Use, modification, redistribution, and commercial deployment
+require a separate written license from the copyright holder,
+subject to the rights provided under GitHub's Terms of Service.
+
+Interested in using this project?
+
+Commercial and individual licensing inquiries are welcome.
+
+**Contact:** sairishigangarapu@gmail.com
+
+See [LICENSE](./LICENSE) for licensing terms.
