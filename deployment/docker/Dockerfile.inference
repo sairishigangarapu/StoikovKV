@@ -1,0 +1,22 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl && rm -rf /var/lib/apt/lists/*
+
+# CPU-only torch for the adapter layer is unnecessary; the real deployment
+# mounts the host GPU and installs torch from the host venv. This image is for
+# the service wrapper and its Python deps.
+COPY shared/ /app/shared/
+COPY stoikov-inference/ /app/stoikov-inference/
+
+RUN pip install --upgrade pip && \
+    pip install fastapi uvicorn pydantic pydantic-settings psutil httpx
+
+ENV PYTHONPATH=/app/shared:/app/stoikov-inference
+
+EXPOSE 8010
+CMD ["python", "-m", "stoikov_inference_service.service"]

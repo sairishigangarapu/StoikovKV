@@ -1,0 +1,25 @@
+flowchart TD
+    START["detect_gpu_profile(device)"] --> DEV{"Device Type"}
+
+    DEV -->|"cuda (NVIDIA)"| NV{"Compute Capability (SM)"}
+    NV -->|"sm_100 / sm_103 (B200/GB200)"| B200["triton_cuda | BF16 | TMA+TMEM\nBLOCK_N=128, stages=4, warps=8"]
+    NV -->|"sm_90 (H100/H200)"| H100["triton_cuda | BF16 | TMA\nBLOCK_N=64..128, stages=4, warps=8"]
+    NV -->|"sm_80 / sm_89 / sm_120\n(A100 / RTX 40 / RTX 50)"| ADA["triton_cuda | FP16/BF16 | L2 Evict Hints\nBLOCK_N=16..64, stages=2..3, warps=4..8"]
+    NV -->|"sm_70 / sm_75\n(V100 / T4 / RTX 2060)"| TURING["triton_cuda | FP16 | No Evict Hints\nBLOCK_N=16..32, stages=2, warps=4"]
+
+    DEV -->|"cuda + HIP (AMD)"| AMD["triton_hip (CDNA2/CDNA3 gfx942)\nBF16 | warp=64 | waves_per_eu=2..4"]
+    DEV -->|"xpu (Intel Arc / Max)"| XPU["triton_xpu | FP16 | grf_mode=large\nBLOCK_N=32..64, stages=3"]
+    DEV -->|"mps (Apple Silicon M1-M4)"| MPS["mps_metal | FP16 (No FP64 Solve!)\ntile_chunk_size=128"]
+    DEV -->|"cpu (Host Laptop/Server)"| ISA{"_detect_cpu_simd_arch()"}
+    ISA -->|"avx512f"| AVX512["cpu_x86_avx512 | BF16 | tile=128"]
+    ISA -->|"avx2"| AVX2["cpu_x86_avx2 | FP32 | tile=64"]
+    ISA -->|"arm64 / aarch64"| NEON["cpu_arm64_neon | FP32 | tile=64"]
+
+    subgraph SpecEncode["ElasticLexicoCodec.speculative_encode()"]
+      E1["Stage 1: 1-Step Ridge GEMM + Optimal Scalar Projection"] --> E2{"Relative Residual\ne_i <= 0.45?"}
+      E2 -->|"YES (~50% tokens)"| E3["Speculative Early Exit (0 Cholesky FLOPs)"]
+      E2 -->|"NO (Hard Tail)"| E4["Selective s x s Cholesky LS Refit\n(FP64 on CUDA/CPU, FP32 on MPS)"]
+      E4 --> E5["Re-sort by Descending |c| (Matryoshka Preserved)"]
+      E3 --> E6["Quantize to 3s+2 Bytes (int16 idx + int8 val + fp16 scale)"]
+      E5 --> E6
+    end

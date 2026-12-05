@@ -1,0 +1,725 @@
+{
+  "repo": "StoikovKV",
+  "node_count": 23,
+  "edge_count": 78,
+  "nodes": [
+    {
+      "module": "server",
+      "path": "server/__init__.py",
+      "lines": 1,
+      "classes": [],
+      "public_functions": [],
+      "imports": []
+    },
+    {
+      "module": "server.config",
+      "path": "server/config.py",
+      "lines": 66,
+      "classes": [
+        "ModelConfig",
+        "CacheConfig",
+        "ServerConfig"
+      ],
+      "public_functions": [
+        "load_yaml_config"
+      ],
+      "imports": []
+    },
+    {
+      "module": "server.main",
+      "path": "server/main.py",
+      "lines": 197,
+      "classes": [
+        "_PayloadTooLargeError",
+        "SecurityGuardASGIMiddleware"
+      ],
+      "public_functions": [],
+      "imports": [
+        "server",
+        "server.config",
+        "server.routes",
+        "server.services",
+        "server.services.cache_manager",
+        "server.services.model_loader",
+        "stoikov_kv",
+        "stoikov_kv._security"
+      ]
+    },
+    {
+      "module": "server.routes",
+      "path": "server/routes/__init__.py",
+      "lines": 1,
+      "classes": [],
+      "public_functions": [],
+      "imports": []
+    },
+    {
+      "module": "server.routes.generate",
+      "path": "server/routes/generate.py",
+      "lines": 672,
+      "classes": [
+        "GenerateRequest",
+        "CompareRequest",
+        "ChatMessage",
+        "ChatRequest"
+      ],
+      "public_functions": [
+        "generate_stream",
+        "chat_stream",
+        "compare_speed_benchmark",
+        "health_check",
+        "metrics",
+        "system_stats",
+        "delete_session",
+        "recalibrate"
+      ],
+      "imports": [
+        "server",
+        "server.config",
+        "server.main",
+        "server.services",
+        "server.services.cache_manager",
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.cache",
+        "stoikov_kv.matryoshka_spec"
+      ]
+    },
+    {
+      "module": "server.services",
+      "path": "server/services/__init__.py",
+      "lines": 1,
+      "classes": [],
+      "public_functions": [],
+      "imports": []
+    },
+    {
+      "module": "server.services.cache_manager",
+      "path": "server/services/cache_manager.py",
+      "lines": 124,
+      "classes": [
+        "CacheManager"
+      ],
+      "public_functions": [],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv.cache"
+      ]
+    },
+    {
+      "module": "server.services.model_loader",
+      "path": "server/services/model_loader.py",
+      "lines": 73,
+      "classes": [],
+      "public_functions": [
+        "load_model_and_tokenizer",
+        "create_cache_factory"
+      ],
+      "imports": [
+        "server",
+        "server.config",
+        "stoikov_kv",
+        "stoikov_kv.cache",
+        "stoikov_kv.calibration"
+      ]
+    },
+    {
+      "module": "stoikov_kv",
+      "path": "src/stoikov_kv/__init__.py",
+      "lines": 129,
+      "classes": [],
+      "public_functions": [],
+      "imports": [
+        "stoikov_kv.atlas_memory",
+        "stoikov_kv.cache",
+        "stoikov_kv.calibration",
+        "stoikov_kv.elastic_lexico",
+        "stoikov_kv.hikvp",
+        "stoikov_kv.inkling_engine",
+        "stoikov_kv.matryoshka_spec",
+        "stoikov_kv.server",
+        "stoikov_kv.triton_kernels"
+      ]
+    },
+    {
+      "module": "stoikov_kv._security",
+      "path": "src/stoikov_kv/_security.py",
+      "lines": 376,
+      "classes": [],
+      "public_functions": [
+        "ensure_secure_triton_cache_dir",
+        "ensure_secure_mpl_cache_dir",
+        "validate_safe_path",
+        "safe_open_regular_read",
+        "secure_makedirs",
+        "secure_atomic_write_bytes",
+        "secure_torch_save",
+        "safe_torch_load",
+        "generate_session_id",
+        "validate_session_id",
+        "verify_api_key",
+        "is_trusted_host_header",
+        "sanitize_chat_content",
+        "require_finite_float",
+        "require_bounded_int"
+      ],
+      "imports": []
+    },
+    {
+      "module": "stoikov_kv.artifacts",
+      "path": "src/stoikov_kv/artifacts.py",
+      "lines": 378,
+      "classes": [],
+      "public_functions": [
+        "create_mock_artifacts",
+        "load_or_create_artifacts"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.calibration",
+        "stoikov_kv.inkling_engine"
+      ]
+    },
+    {
+      "module": "stoikov_kv.atlas_memory",
+      "path": "src/stoikov_kv/atlas_memory.py",
+      "lines": 1077,
+      "classes": [
+        "AtlasTriple",
+        "AtlasDocumentChunk",
+        "AtlasMemoryBank"
+      ],
+      "public_functions": [
+        "format_kg_triples",
+        "consolidate_kg_triples",
+        "apply_rope_to_atlas_keys",
+        "rectangular_attention"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.hikvp"
+      ]
+    },
+    {
+      "module": "stoikov_kv.cache",
+      "path": "src/stoikov_kv/cache.py",
+      "lines": 2908,
+      "classes": [
+        "_HeadTierState",
+        "StoikovKVCache"
+      ],
+      "public_functions": [],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.artifacts",
+        "stoikov_kv.calibration",
+        "stoikov_kv.controller",
+        "stoikov_kv.elastic_lexico",
+        "stoikov_kv.hikvp",
+        "stoikov_kv.triton_kernels"
+      ]
+    },
+    {
+      "module": "stoikov_kv.calibration",
+      "path": "src/stoikov_kv/calibration.py",
+      "lines": 2318,
+      "classes": [],
+      "public_functions": [
+        "load_model_and_tokenizer",
+        "score_write_time",
+        "score_tokens_write_time",
+        "reduce_attention_to_kv_heads",
+        "evaluate_write_time_probe",
+        "calibrate_model",
+        "evaluate_compressed_cache_passkey"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.elastic_lexico",
+        "stoikov_kv.fallback_model",
+        "stoikov_kv.inkling_engine"
+      ]
+    },
+    {
+      "module": "stoikov_kv.cli",
+      "path": "src/stoikov_kv/cli.py",
+      "lines": 282,
+      "classes": [],
+      "public_functions": [
+        "build_parser",
+        "main"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.calibration",
+        "stoikov_kv.server"
+      ]
+    },
+    {
+      "module": "stoikov_kv.controller",
+      "path": "src/stoikov_kv/controller.py",
+      "lines": 241,
+      "classes": [
+        "OnlineRegimeChangeController"
+      ],
+      "public_functions": [
+        "stoikov_control_step"
+      ],
+      "imports": []
+    },
+    {
+      "module": "stoikov_kv.elastic_lexico",
+      "path": "src/stoikov_kv/elastic_lexico.py",
+      "lines": 1131,
+      "classes": [
+        "QuantizedInt8Values",
+        "ElasticLexicoCodec"
+      ],
+      "public_functions": [
+        "quantize_sorted_atoms",
+        "compute_break_even_length"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.triton_kernels"
+      ]
+    },
+    {
+      "module": "stoikov_kv.fallback_model",
+      "path": "src/stoikov_kv/fallback_model.py",
+      "lines": 691,
+      "classes": [
+        "FallbackQwen2Config",
+        "FallbackTokenizerBatch",
+        "FallbackQwen2Tokenizer",
+        "FallbackCausalLMOutput",
+        "FallbackQwen2Attention",
+        "FallbackQwen2DecoderLayer",
+        "FallbackQwen2InnerModel",
+        "FallbackQwen2ForCausalLM"
+      ],
+      "public_functions": [],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv.calibration"
+      ]
+    },
+    {
+      "module": "stoikov_kv.hikvp",
+      "path": "src/stoikov_kv/hikvp.py",
+      "lines": 1930,
+      "classes": [
+        "HiKVPConfig",
+        "HiKVPPage",
+        "GPULRUPageCache",
+        "HierarchicalKVHeadIndex",
+        "HiKVPStore"
+      ],
+      "public_functions": [],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security"
+      ]
+    },
+    {
+      "module": "stoikov_kv.inkling_engine",
+      "path": "src/stoikov_kv/inkling_engine.py",
+      "lines": 771,
+      "classes": [
+        "_InklingRMSNorm",
+        "_InklingLoopedAttention",
+        "_InklingDecoderBlock",
+        "Inkling2LoopForCausalLM"
+      ],
+      "public_functions": [
+        "is_inkling_model_path",
+        "resolve_inkling_dir",
+        "build_or_load_inkling_artifacts",
+        "load_inkling_model_and_tokenizer"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.cache",
+        "stoikov_kv.calibration"
+      ]
+    },
+    {
+      "module": "stoikov_kv.matryoshka_spec",
+      "path": "src/stoikov_kv/matryoshka_spec.py",
+      "lines": 682,
+      "classes": [
+        "MatryoshkaSpecResult"
+      ],
+      "public_functions": [
+        "matryoshka_speculative_generate"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.cache"
+      ]
+    },
+    {
+      "module": "stoikov_kv.server",
+      "path": "src/stoikov_kv/server.py",
+      "lines": 575,
+      "classes": [
+        "StoikovInferenceEngine"
+      ],
+      "public_functions": [
+        "create_http_server"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security",
+        "stoikov_kv.cache",
+        "stoikov_kv.calibration",
+        "stoikov_kv.matryoshka_spec"
+      ]
+    },
+    {
+      "module": "stoikov_kv.triton_kernels",
+      "path": "src/stoikov_kv/triton_kernels.py",
+      "lines": 981,
+      "classes": [
+        "GPUHardwareProfile",
+        "CUDAGraphDecodeRunner"
+      ],
+      "public_functions": [
+        "can_use_triton",
+        "detect_gpu_profile",
+        "simulate_hardware_profile",
+        "select_kernel_config",
+        "triton_lexico_reconstruct",
+        "triton_fused_kv_lexico_materialize",
+        "triton_fused_write_probe",
+        "triton_fused_lexico_sdpa"
+      ],
+      "imports": [
+        "stoikov_kv",
+        "stoikov_kv._security"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "server.main",
+      "to": "server"
+    },
+    {
+      "from": "server.main",
+      "to": "server.config"
+    },
+    {
+      "from": "server.main",
+      "to": "server.routes"
+    },
+    {
+      "from": "server.main",
+      "to": "server.services"
+    },
+    {
+      "from": "server.main",
+      "to": "server.services.cache_manager"
+    },
+    {
+      "from": "server.main",
+      "to": "server.services.model_loader"
+    },
+    {
+      "from": "server.main",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "server.main",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "server"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "server.config"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "server.main"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "server.services"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "server.services.cache_manager"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "stoikov_kv.cache"
+    },
+    {
+      "from": "server.routes.generate",
+      "to": "stoikov_kv.matryoshka_spec"
+    },
+    {
+      "from": "server.services.cache_manager",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "server.services.cache_manager",
+      "to": "stoikov_kv.cache"
+    },
+    {
+      "from": "server.services.model_loader",
+      "to": "server"
+    },
+    {
+      "from": "server.services.model_loader",
+      "to": "server.config"
+    },
+    {
+      "from": "server.services.model_loader",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "server.services.model_loader",
+      "to": "stoikov_kv.cache"
+    },
+    {
+      "from": "server.services.model_loader",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.atlas_memory"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.cache"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.elastic_lexico"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.hikvp"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.inkling_engine"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.matryoshka_spec"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.server"
+    },
+    {
+      "from": "stoikov_kv",
+      "to": "stoikov_kv.triton_kernels"
+    },
+    {
+      "from": "stoikov_kv.artifacts",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.artifacts",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.artifacts",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv.artifacts",
+      "to": "stoikov_kv.inkling_engine"
+    },
+    {
+      "from": "stoikov_kv.atlas_memory",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.atlas_memory",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.atlas_memory",
+      "to": "stoikov_kv.hikvp"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv.artifacts"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv.controller"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv.elastic_lexico"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv.hikvp"
+    },
+    {
+      "from": "stoikov_kv.cache",
+      "to": "stoikov_kv.triton_kernels"
+    },
+    {
+      "from": "stoikov_kv.calibration",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.calibration",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.calibration",
+      "to": "stoikov_kv.elastic_lexico"
+    },
+    {
+      "from": "stoikov_kv.calibration",
+      "to": "stoikov_kv.fallback_model"
+    },
+    {
+      "from": "stoikov_kv.calibration",
+      "to": "stoikov_kv.inkling_engine"
+    },
+    {
+      "from": "stoikov_kv.cli",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.cli",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.cli",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv.cli",
+      "to": "stoikov_kv.server"
+    },
+    {
+      "from": "stoikov_kv.elastic_lexico",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.elastic_lexico",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.elastic_lexico",
+      "to": "stoikov_kv.triton_kernels"
+    },
+    {
+      "from": "stoikov_kv.fallback_model",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.fallback_model",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv.hikvp",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.hikvp",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.inkling_engine",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.inkling_engine",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.inkling_engine",
+      "to": "stoikov_kv.cache"
+    },
+    {
+      "from": "stoikov_kv.inkling_engine",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv.matryoshka_spec",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.matryoshka_spec",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.matryoshka_spec",
+      "to": "stoikov_kv.cache"
+    },
+    {
+      "from": "stoikov_kv.server",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.server",
+      "to": "stoikov_kv._security"
+    },
+    {
+      "from": "stoikov_kv.server",
+      "to": "stoikov_kv.cache"
+    },
+    {
+      "from": "stoikov_kv.server",
+      "to": "stoikov_kv.calibration"
+    },
+    {
+      "from": "stoikov_kv.server",
+      "to": "stoikov_kv.matryoshka_spec"
+    },
+    {
+      "from": "stoikov_kv.triton_kernels",
+      "to": "stoikov_kv"
+    },
+    {
+      "from": "stoikov_kv.triton_kernels",
+      "to": "stoikov_kv._security"
+    }
+  ]
+}

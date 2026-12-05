@@ -23,7 +23,7 @@
 ```mermaid
 flowchart TB
     subgraph ClientLayer["1. Client & Observability Plane"]
-        UI["Next.js 14 Telemetry Dashboard<br/>(ChatInterface, HeadRouterMap,<br/>MetricsDashboard, KVPressureGauge)"]
+        UI["Next.js 14 OpenTelemetry Control Plane<br/>(ClusterOverviewBar, NodeFleetGrid,<br/>InferenceSLOCharts, TraceSpanTable)"]
         CLI["Stoikov CLI (stoikov_kv/cli.py)<br/>calibrate | chat | serve | bench"]
         OAI["OpenAI SDK / Local Harnesses<br/>(/v1/chat/completions, /v1/completions)"]
     end
@@ -91,10 +91,10 @@ Maps limit-order-book market-making stochastic optimal control directly onto GPU
 
 | Quantitative Finance Model | Equation in StoikovKV | Systems Engineering Role |
 | :--- | :--- | :--- |
-| **Avellaneda–Stoikov (2008) Inventory & Spread** | $q_t = \text{clip}\!\left(\frac{N_{\text{seq}} - N_{\text{target}}}{N_{\text{target}}}, -1, 1\right)$, $\text{skew}_t = q_t \gamma \sigma_t^2$, $\delta_t^* = \frac{1}{2}\gamma\sigma_t^2 + \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa_t}\right)$ | Relaxes `keep_ratio` when VRAM inventory is negative ($q_t < 0$, boosting 7B multi-fact QA `3.5x`: `12.5% -> 43.8%`) and tightens retention as $q_t \to +1$. |
+| **Avellaneda–Stoikov (2008) Inventory & Spread** | $q_t = \text{clip}\!\left(\frac{N_{\text{seq}} - N_{\text{target}}}{N_{\text{target}}}, -1, 1\right)$, $\text{skew}_t = q_t \gamma \sigma_t^2$, $\delta_t^* = \frac{1}{2}\gamma\sigma_t^2 + \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa_t}\right)$ | Relaxes `keep_ratio` when VRAM inventory is negative ($q_t < 0$, boosting 7B multi-fact QA `12.5% -> 43.8%`, and **`100.0%`** once paired with the `v0.3.0` bounded prefill decay floor `min=0.35`) and tightens retention as $q_t \to +1$. |
 | **Hawkes (1971) Self-Exciting Arrival ($\kappa_t$)** | $\kappa_t = \kappa_0 + \alpha_H \sum_{s < t} e^{-\beta_H (t-s)}\mathbb{I}[z_s > \tau_{\text{jump}}]$, $\Delta\delta_t = \delta^*(\sigma_t^2, \kappa_0) - \delta^*(\sigma_t^2, \kappa_t) \ge 0$ | Detects clustered high-novelty reasoning bursts, granting a **non-negative liquidity rebate** to retain co-occurring facts (`cache.py` & `hikvp.py`) before decaying back to $\kappa_0 = 1.5$. |
 | **GLFT (2013) + Almgren–Chriss (2001) Overload Skew** | $\text{overload}_t = \gamma_{\text{AC}}\frac{\sinh(2 q_t)}{\sinh(2)}\mathbb{I}[q_t > 0]$ + terminal cap `max_h2o_tokens` | Prevents unbounded KV growth during ultra-low-volatility ($\sigma_t^2 \to 0$) repetitive log streams where classic $q_t \sigma_t^2$ skew vanishes. |
-| **Easley–López de Prado–O'Hara (2012) VPIN Gate** | $\text{VPIN}_t = \frac{\|\bar{\Delta u}_t\|_2}{\overline{\|\Delta u_t\|_2} + \epsilon} \in [0, 1]$ | Distinguishes symmetric 1-token lexical/punctuation chatter (low VPIN -> preserve $\beta_{\text{stat}} = 0.99$) from aligned directional topic shifts (high VPIN + $z_t > \tau_z$ -> fire $\beta_{\text{shift}} = 0.65$ to flush stale Turn-1 heavy hitters). |
+| **Easley–López de Prado–O'Hara (2012) VPIN Gate** | $\text{VPIN}_t = \frac{\lVert \bar{\Delta u}_t\rVert_2}{\overline{\lVert \Delta u_t\rVert_2} + \epsilon} \in [0, 1]$ | Distinguishes symmetric 1-token lexical/punctuation chatter (low VPIN -> preserve $\beta_{\text{stat}} = 0.99$) from aligned directional topic shifts (high VPIN + $z_t > \tau_z$ -> fire $\beta_{\text{shift}} = 0.65$ to flush stale Turn-1 heavy hitters). |
 
 To avoid `cudaStreamSynchronize()` pipeline bubbles, Layer 0 samples query-subspace energy on a **16-token stride** and transfers a single 64-float vector to L1 CPU cache (`0` per-token `.item()` stalls).
 
@@ -161,7 +161,7 @@ Exploits magnitude-sorted nested dictionary atoms ($|y_{(1)}| \ge \dots \ge |y_{
 - **Core Security Module (`src/stoikov_kv/_security.py`)**: Per-UID `0o700` Triton/Matplotlib cache isolation, `O_NOFOLLOW` FD-pinned `safe_open_regular_read` + `safe_torch_load` (`weights_only=True`), multi-level symlink & `..` traversal refusal, atomic `0o600` `mkstemp` + `fsync` + `os.replace` writes, `hmac.compare_digest` API-key auth, 192-bit `secrets.token_urlsafe(24)` session IDs, and chat role-injection sanitization.
 - **Dual Serving Options**:
   1. Zero-dependency OpenAI HTTP server (`stoikov_kv/server.py`, `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/telemetry`, `/health`) with bounded concurrency semaphore (`429`), socket timeouts, `1 MiB` body cap (`413`), `_gpu_lock`, DNS-rebinding `Host` & `Origin` checks, and `daemon_threads=True`.
-  2. FastAPI + Next.js 14 Dashboard (`server/` + `frontend/`): Pure ASGI boundary guard (`SecurityGuardASGIMiddleware`) enforcing chunked-stream byte caps (`413`), DNS-rebinding `Host` (`400`) & cross-origin CSRF (`403`) blocks, per-token disconnect cancellation (`http_request.is_disconnected()`), and bounded `OrderedDict` LRU session management (`max_sessions=32`).
+  2. FastAPI + Next.js 14 OpenTelemetry Multi-Node Control Plane (`server/` + `server/routes/otel.py` + `frontend/`): Pure ASGI boundary guard (`SecurityGuardASGIMiddleware`) enforcing chunked-stream byte caps (`413`), DNS-rebinding `Host` (`400`) & cross-origin CSRF (`403`) blocks, per-token disconnect cancellation (`http_request.is_disconnected()`), bounded `OrderedDict` LRU session management (`max_sessions=32`), and real-time fleet/SLO/span observability backed by the Zero-JVM `TopicBroker` (`src/stoikov_kv/event_bus.py`).
 
 ---
 
@@ -204,6 +204,11 @@ flowchart LR
 
 7. **Phase 6 — Two-Pass Red-Team Security Hardening (`48/48` Tests)**:
    - Hardened serialization (`weights_only=True` on `O_NOFOLLOW` FDs), per-UID `0o700` Triton/Matplotlib caches, in-kernel GPU atom bounds clamping, `trust_remote_code=False` defaults, safetensors header caps, atomic `0o600` checkpoints/mmaps, pure ASGI chunked-body/DNS-rebinding/CSRF guards, 192-bit session IDs with bounded LRU, per-token disconnect cancellation, and Next.js security headers/CVE cleanup.
+
+8. **Phase 7 (`v0.3.0`) — Native `vLLM 0.27.1` Parity, Ragged GQA FlashDecoding + Bucketed CUDA Graphs, Zero-JVM Event Bus & OpenTelemetry Control Plane**:
+   - Closed 7B `multi_fact_qa` from `43.8%` to **`100.0%`** via the bounded prefill decay floor (`decay_scale = max(16.0, n_over / 4.0)`, `min=0.35`, Anchor Shield `score >= 60.0` in `cache.py:L1256–L1264`) and verified real pretrained WikiText-103 PPL (`1.5B: 8.827→9.368`, `7B: 6.431→6.970`) and LongBench (`100.0%`).
+   - Built Option A (`src/stoikov_kv/qwen_engine.py`, `stoikov_native_v4_triton_cg`: fused Triton ragged GQA FlashDecoding + bucketed CUDA Graphs, `max_err = 0.000244`, `369.4 tok/s` AC, `9.4 ms` p50 TTFT, `15.8/17.0/17.5 ms` ITL, `100%` Goodput, `85.0%` KV saved) and Option B (`src/stoikov_kv/vllm_connector.py`, native `vLLM 0.27.1` V1 async CUDA stream offload connector, `370.3 tok/s` AC = `98.9%` of `vllm_fp8`, `84.5%` compressed tier saved).
+   - Implemented the Zero-JVM Kafka-style `TopicBroker` (`src/stoikov_kv/event_bus.py`, `4/4` tests), mounted `server/routes/otel.py`, replaced the legacy chat UI in `frontend/` with the OpenTelemetry Multi-Node Control Plane (`npm run build`: `0` errors), and authored [Handbook 07 — The Mathematical Architecture](./handbooks/07-mathematical-architecture/README.md).
 
 ---
 

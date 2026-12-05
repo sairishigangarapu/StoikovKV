@@ -20,7 +20,7 @@ Evaluated directly on real pretrained HuggingFace weights (**`Qwen/Qwen2.5-1.5B-
 
 ### 0.1 Multi-Scale Held-Out Write-Time Subspace Probe (`1,440` Combined `(layer, prompt)` Pairs)
 
-| Real Pretrained Checkpoint | Placement / Calib Time | Held-Out Pairs | Sink-Aug. Probe $\rho$ (Mean $\pm$ SD) | Sink-Aug. Recall@20% | Raw Probe ($t \ge 4$) $\rho$ | Value-Norm ($\|V_t\|_2$) $\rho$ | Dict MSE / FP64 Residual |
+| Real Pretrained Checkpoint | Placement / Calib Time | Held-Out Pairs | Sink-Aug. Probe $\rho$ (Mean $\pm$ SD) | Sink-Aug. Recall@20% | Raw Probe ($t \ge 4$) $\rho$ | Value-Norm ($\lVert V_t\rVert_2$) $\rho$ | Dict MSE / FP64 Residual |
 |---|---|---:|---:|---:|---:|---:|---|
 | **`Qwen/Qwen2.5-1.5B-Instruct`** | 100% GPU FP16 (`11.57 s`) | 336 | **0.5733 $\pm$ 0.2716** | **52.19% $\pm$ 18.09%** | **0.4020 $\pm$ 0.2887** | -0.0354 | `0.001545` / `7.31e-16` |
 | **`Qwen/Qwen2.5-3B-Instruct`** | 100% GPU FP16 (`15.59 s`) | 432 | **0.5655 $\pm$ 0.2456** | **52.64% $\pm$ 15.99%** | **0.3903 $\pm$ 0.2758** | -0.0031 | `0.001585` / `6.89e-16` |
@@ -54,11 +54,11 @@ Evaluated directly on real pretrained HuggingFace weights (**`Qwen/Qwen2.5-1.5B-
 
 | Sparsity $s$ | Bytes / Vec (`3s+2`) | 1-Step Cosine | OMP Cosine | FISTA Cosine | 1-Step Enc (ms) | 1-Step Dec (ms) | OMP Enc (ms) | FISTA Enc (ms) | Speedup vs. OMP | Speedup vs. FISTA |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **4** | 14 B | 0.4677 | 0.4736 | 0.4718 | **1.896** | 0.198 | 16.812 | 10.419 | **8.87$\times$** | **5.50$\times$** |
-| **8** | 26 B | 0.5852 | 0.5921 | 0.5903 | **0.869** | 0.106 | 5.021 | 10.367 | **5.78$\times$** | **11.93$\times$** |
-| **12** | 38 B | 0.6609 | 0.6686 | 0.6667 | **0.847** | 0.105 | 6.492 | 10.257 | **7.67$\times$** | **12.11$\times$** |
-| **16** | 50 B | 0.7167 | 0.7249 | 0.7232 | **0.849** | 0.108 | 8.208 | 10.287 | **9.66$\times$** | **12.11$\times$** |
-| **32** | 98 B | 0.8488 | 0.8586 | 0.8572 | **0.877** | 0.160 | 32.959 | 11.643 | **37.58$\times$** | **13.27$\times$** |
+| **4** | 14 B | 0.4677 | 0.4736 | 0.4718 | **1.896** | 0.198 | 16.812 | 10.419 | **8.87×** | **5.50×** |
+| **8** | 26 B | 0.5852 | 0.5921 | 0.5903 | **0.869** | 0.106 | 5.021 | 10.367 | **5.78×** | **11.93×** |
+| **12** | 38 B | 0.6609 | 0.6686 | 0.6667 | **0.847** | 0.105 | 6.492 | 10.257 | **7.67×** | **12.11×** |
+| **16** | 50 B | 0.7167 | 0.7249 | 0.7232 | **0.849** | 0.108 | 8.208 | 10.287 | **9.66×** | **12.11×** |
+| **32** | 98 B | 0.8488 | 0.8586 | 0.8572 | **0.877** | 0.160 | 32.959 | 11.643 | **37.58×** | **13.27×** |
 
 ### 0.4 Strict Lossless Matryoshka Speculative Parity Audit (`strict_rejection_sampling=True`, Real `Qwen2.5-1.5B`)
 
@@ -71,7 +71,7 @@ Evaluated directly on real pretrained HuggingFace weights (**`Qwen/Qwen2.5-1.5B-
 
 ### 0.5 $10{,}000$-Draw Monte Carlo Speculative Distributional Equivalence Audit (`audit_speculative_distribution.py`, Real `Qwen2.5-1.5B`, $T=1.0$, `top_k=32`, $H(p)=1.881\text{ nats}$, i.i.d. Ref. $\text{TVD}=0.0128$)
 
-| Draft Atoms $m$ | Raw Logit Diff $\|\ell_p - \ell_q\|_2$ | Draft Dist. $\text{TVD}(q, p)$ | Analytical Marginal Err | Empirical $\alpha$ ($\mathbb{E}[\alpha]$) | 10k-Draw $\text{TVD}(\hat{p}_{\text{spec}}, p)$ | Pearson $\chi^2$ (`df=16`) | Goodness-of-Fit $p$-value |
+| Draft Atoms $m$ | Raw Logit Diff $\lVert \ell_p - \ell_q\rVert_2$ | Draft Dist. $\text{TVD}(q, p)$ | Analytical Marginal Err | Empirical $\alpha$ ($\mathbb{E}[\alpha]$) | 10k-Draw $\text{TVD}(\hat{p}_{\text{spec}}, p)$ | Pearson $\chi^2$ (`df=16`) | Goodness-of-Fit $p$-value |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | **$m = 2$** | `26.001` | `0.0443` | `2.9e-17` | `0.9539` (`0.9557`) | **0.0129** | `19.83` | **0.2280** |
 | **$m = 4$** | `16.984` | `0.0268` | `3.0e-17` | `0.9721` (`0.9732`) | **0.0096** | `15.58` | **0.4823** |
@@ -88,22 +88,22 @@ Evaluated directly on real HuggingFace `Qwen2ForCausalLM` pretrained weights (`Q
 - **Calibration Wall Time on RTX 4060 Laptop GPU:** **`8.92 s`** (`D` shape `(28, 128, 128)`, mean reconstruction MSE `0.001545`, FP64 solve relative residual `7.31e-16`)
 - **Held-Out Needle Selectivity Score:** **`0.9923`** (`ROLE_RETRIEVAL_FP16 = 3 (5.4%)`, `ROLE_PEAKED_H2O = 50 (89.3%)`, `ROLE_DIFFUSE_LEXICO = 3 (5.4%)` co-located onto the 3 retrieval layers so `25/28` layers are 100% pure H2O)
 
-| Probe Variant (Real `Qwen/Qwen2.5-1.5B-Instruct`) | Spearman $\rho$ (Mean $\pm$ SD) | Recall@20% (Mean $\pm$ SD) | Gain over $\|V_t\|_2$ Baseline |
+| Probe Variant (Real `Qwen/Qwen2.5-1.5B-Instruct`) | Spearman $\rho$ (Mean $\pm$ SD) | Recall@20% (Mean $\pm$ SD) | Gain over $\lVert V_t\rVert_2$ Baseline |
 |---|---:|---:|---:|
 | **Sink-Augmented Directional Subspace Probe** ($+100.0$ on `0..3`) | **0.5733 $\pm$ 0.2716** | **52.19% $\pm$ 18.09%** | **+0.6087 $\rho$** (+29.49% Recall@20%) |
 | **Raw Directional Subspace Probe** ($t \ge 4$, no sink bonus) | **0.4020 $\pm$ 0.2887** | **36.73% $\pm$ 18.67%** | **+0.4374 $\rho$** (+14.03% Recall@20%) |
-| **Value-Norm Baseline** ($\|V_t\|_2$ only) | -0.0354 | 22.70% | — |
+| **Value-Norm Baseline** ($\lVert V_t\rVert_2$ only) | -0.0354 | 22.70% | — |
 
 ### 1.2 Real-Weights 1-Step ElasticNet vs. OMP vs. FISTA (`1,024` Real `Qwen2.5-1.5B` KV Vectors)
 Evaluated on `1,024` real pre-RoPE KV activation vectors extracted from `Qwen/Qwen2.5-1.5B-Instruct` layer 10 on CUDA:
 
 | Sparsity $s$ | Bytes / Vec (`3s+2`) | Ratio vs. FP16 (`256 B`) | Fast 1-Step Cosine | OMP Cosine | FISTA Cosine | Fast Encode (ms) |OMP Encode (ms) | FISTA Encode (ms) | Speedup vs. OMP | Speedup vs. FISTA |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **4** | 14 B | 18.29$\times$ | **0.5419** | 0.5461 | 0.5449 | **0.940** | 9.597 | 11.167 | **10.21$\times$** | **11.88$\times$** |
-| **8** | 26 B | 9.85$\times$ | **0.6436** | 0.6499 | 0.6485 | **0.912** | 4.998 | 10.999 | **5.48$\times$** | **12.06$\times$** |
-| **12** | 38 B | 6.74$\times$ | **0.7090** | 0.7163 | 0.7149 | **0.938** | 6.866 | 10.749 | **7.32$\times$** | **11.46$\times$** |
-| **16** | 50 B | 5.12$\times$ | **0.7566** | 0.7648 | 0.7635 | **0.883** | 8.671 | 11.594 | **9.82$\times$** | **13.13$\times$** |
-| **32** | 98 B | 2.61$\times$ | **0.8678** | 0.8798 | 0.8785 | **0.906** | 27.497 | 11.542 | **30.35$\times$** | **12.74$\times$** |
+| **4** | 14 B | 18.29× | **0.5419** | 0.5461 | 0.5449 | **0.940** | 9.597 | 11.167 | **10.21×** | **11.88×** |
+| **8** | 26 B | 9.85× | **0.6436** | 0.6499 | 0.6485 | **0.912** | 4.998 | 10.999 | **5.48×** | **12.06×** |
+| **12** | 38 B | 6.74× | **0.7090** | 0.7163 | 0.7149 | **0.938** | 6.866 | 10.749 | **7.32×** | **11.46×** |
+| **16** | 50 B | 5.12× | **0.7566** | 0.7648 | 0.7635 | **0.883** | 8.671 | 11.594 | **9.82×** | **13.13×** |
+| **32** | 98 B | 2.61× | **0.8678** | 0.8798 | 0.8785 | **0.906** | 27.497 | 11.542 | **30.35×** | **12.74×** |
 
 ### 1.3 Real-Weights 6-Way Equal-Budget (~20% KV Memory) Multi-Turn Cache Ablation (`Qwen/Qwen2.5-1.5B-Instruct`)
 Evaluated on a `1,024`-token two-turn prompt on real `Qwen/Qwen2.5-1.5B-Instruct` (Turn 1: Distributed systems notes with planted passkey `"94812"` across 4 early depths `{5%, 12%, 22%, 35%}`; Turn 2: Abrupt topic shift to CSS glassmorphism design tokens):
@@ -126,15 +126,15 @@ Evaluated on real `Qwen/Qwen2.5-1.5B-Instruct` (`cuda:0`) under a fixed `128 MB`
 | **B = 2** | 54.96 MB | `OK` | 36.5 tok/s | **12.05 MB** (`4.56x` smaller) | `OK` | 27.2 tok/s | — |
 | **B = 4** | 109.92 MB | `OK` (Max Batch) | **70.8 tok/s** (Ceiling) | **24.11 MB** (`4.56x` smaller) | `OK` | 54.6 tok/s | — |
 | **B = 8** | 227.50 MB | **`KV_POOL_OOM`** | `0.0 tok/s` (OOM) | **48.22 MB** | **`OK`** | **105.9 tok/s** | **+49.6% over FP16 Max** |
-| **B = 12** | 341.25 MB | **`KV_POOL_OOM`** | `0.0 tok/s` (OOM) | **72.33 MB** | **`OK`** | **149.1 tok/s** | **2.11$\times$ over FP16 Max (`70.8 tok/s`)** |
+| **B = 12** | 341.25 MB | **`KV_POOL_OOM`** | `0.0 tok/s` (OOM) | **72.33 MB** | **`OK`** | **149.1 tok/s** | **2.11× over FP16 Max (`70.8 tok/s`)** |
 
 ### 1.5 Real-Weights Compressed-Cache Passkey Retrieval, `model.generate` & Matryoshka Speculative Decoding
 | Policy (`Qwen/Qwen2.5-1.5B-Instruct`) | Effective Bytes / Vec | Compression vs. FP16 | Calibration Passkey Acc | Held-Out Passkey Acc | Overall Top-1 Acc | Passkey Prob Retention | Logit Cosine | Next-Token KL |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Full FP16** (`full_fp16`) | 256.00 B | 1.00$\times$ | **100.0%** | **100.0%** | **100.0%** | 100.0% | 1.0000 | 0.0000 |
-| **StoikovKV Hybrid Verify** (`stoikov_hybrid_s16`) | 171.36 B | **1.49$\times$** | **100.0%** | **100.0%** | **100.0%** | 82.80% | **0.9096** | 0.2394 |
-| **StoikovKV Hybrid Draft** (`stoikov_hybrid_draft_m4`) | 132.79 B | **1.93$\times$** | **100.0%** | **100.0%** | **100.0%** | 77.19% | **0.9076** | 0.3432 |
-| **Unprotected Ablation** (`unprotected_ablation`) | 5.00 B | 51.20$\times$ | **0.0%** | **0.0%** | **0.0%** | 2.68% | 0.5777 | 3.6446 |
+| **Full FP16** (`full_fp16`) | 256.00 B | 1.00× | **100.0%** | **100.0%** | **100.0%** | 100.0% | 1.0000 | 0.0000 |
+| **StoikovKV Hybrid Verify** (`stoikov_hybrid_s16`) | 171.36 B | **1.49×** | **100.0%** | **100.0%** | **100.0%** | 82.80% | **0.9096** | 0.2394 |
+| **StoikovKV Hybrid Draft** (`stoikov_hybrid_draft_m4`) | 132.79 B | **1.93×** | **100.0%** | **100.0%** | **100.0%** | 77.19% | **0.9076** | 0.3432 |
+| **Unprotected Ablation** (`unprotected_ablation`) | 5.00 B | 51.20× | **0.0%** | **0.0%** | **0.0%** | 2.68% | 0.5777 | 3.6446 |
 
 - **Drop-In `model.generate(..., past_key_values=cache)` (`412`-Token Vault Prompt):** Outputs exact `'94812.'` at **`39.50%` of FP16 (`60.50%` physical KV memory reduction)**.
 - **Matryoshka Self-Speculative Decoding (`gamma_spec = 4, draft_atoms = 4, verify_atoms = 16`):** Outputs exact `'94812. Remember this code...'` with **`100.0%` empirical acceptance rate ($\alpha = 1.0000$)**.
@@ -147,9 +147,9 @@ Evaluated on **336 held-out `(layer, prompt)` pairs** (`6` held-out prompts $\ti
 
 | Probe Variant | Spearman $\rho$ (Mean $\pm$ SD) | Recall@20% (Mean $\pm$ SD) | Sink Tokens | Sink Bonus |
 |---|---:|---:|---:|---:|
-| **Raw Directional Subspace Probe** ($\sigma((K_t U_Q)_0) \cdot \|K_t U_Q\|_2 \cdot \|V_t\|_2$, $t \ge 4$) | **0.5776 $\pm$ 0.2240** | **52.27% $\pm$ 17.50%** | 0 | 0.0 |
+| **Raw Directional Subspace Probe** ($\sigma((K_t U_Q)_0) \cdot \lVert K_t U_Q\rVert_2 \cdot \lVert V_t\rVert_2$, $t \ge 4$) | **0.5776 $\pm$ 0.2240** | **52.27% $\pm$ 17.50%** | 0 | 0.0 |
 | **Sink-Augmented Probe** ($+100.0$ on indices `0..3`) | **0.4892 $\pm$ 0.2233** | **56.51% $\pm$ 18.02%** | 4 | +100.0 |
-| **Value-Norm Baseline** ($\|V_t\|_2$ only) | 0.5612 | 58.70% | 0 | 0.0 |
+| **Value-Norm Baseline** ($\lVert V_t\rVert_2$ only) | 0.5612 | 58.70% | 0 | 0.0 |
 
 - **Head Role Classification:** `ROLE_RETRIEVAL_FP16 = 5.0%–5.4%`, `ROLE_PEAKED_H2O = 83.9%–85.0%`, `ROLE_DIFFUSE_LEXICO = 10.0%–10.7%`; Held-Out Needle Selectivity Score = **`1.0000`**.
 - **Universal Dictionary & FP64 Ridge Preconditioner:** $D \in \mathbb{R}^{128 \times 128}$, $W_{\text{ridge}} \in \mathbb{R}^{128 \times 128}$ ($\lambda_2 = 0.1$), Mean Reconstruction MSE = `0.000220`, Max FP64 Linear Solve Relative Residual = **`7.20e-16`**.
@@ -162,11 +162,11 @@ Evaluated on `1,024` held-out KV vectors (`head_dim = 128`, `torch.float16` on C
 
 | Sparsity $s$ | Bytes / Vec (`3s+2`) | Ratio vs. FP16 (`256 B`) | Fast 1-Step Cosine | OMP Cosine | FISTA Cosine | Fast Encode (ms) | Fast Decode (ms) | OMP Encode (ms) | FISTA Encode (ms) | Speedup vs. OMP | Speedup vs. FISTA |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **4** | 14 B | 18.29$\times$ | 0.6129 | 0.6142 | 0.6140 | **0.529** | **0.108** | 1.676 | 8.917 | **3.17$\times$** | **16.87$\times$** |
-| **8** | 26 B | 9.85$\times$ | 0.7133 | 0.7159 | 0.7156 | **0.547** | **0.137** | 2.702 | 8.766 | **4.94$\times$** | **16.03$\times$** |
-| **12** | 38 B | 6.74$\times$ | 0.7713 | 0.7750 | 0.7748 | **0.531** | **0.139** | 3.816 | 8.365 | **7.19$\times$** | **15.76$\times$** |
-| **16** | 50 B | 5.12$\times$ | 0.8103 | 0.8153 | 0.8151 | **0.527** | **0.167** | 4.957 | 8.336 | **9.40$\times$** | **15.81$\times$** |
-| **32** | 98 B | 2.61$\times$ | 0.8945 | 0.9067 | 0.9064 | **0.594** | **0.243** | 18.776 | 8.979 | **31.60$\times$** | **15.11$\times$** |
+| **4** | 14 B | 18.29× | 0.6129 | 0.6142 | 0.6140 | **0.529** | **0.108** | 1.676 | 8.917 | **3.17×** | **16.87×** |
+| **8** | 26 B | 9.85× | 0.7133 | 0.7159 | 0.7156 | **0.547** | **0.137** | 2.702 | 8.766 | **4.94×** | **16.03×** |
+| **12** | 38 B | 6.74× | 0.7713 | 0.7750 | 0.7748 | **0.531** | **0.139** | 3.816 | 8.365 | **7.19×** | **15.76×** |
+| **16** | 50 B | 5.12× | 0.8103 | 0.8153 | 0.8151 | **0.527** | **0.167** | 4.957 | 8.336 | **9.40×** | **15.81×** |
+| **32** | 98 B | 2.61× | 0.8945 | 0.9067 | 0.9064 | **0.594** | **0.243** | 18.776 | 8.979 | **31.60×** | **15.11×** |
 
 ---
 
@@ -234,7 +234,9 @@ Evaluated 100% on `cuda:0` (`NVIDIA GeForce RTX 4060 Laptop GPU`, `6.5 GiB` budg
 | **Full FP16** (`B0_full_fp16`) | **100.0%** | **100.0%** (`1.0000`) | **100.0%** | 0.0% | **24.43 tok/s** *(up from 19.66)* |
 | **Standalone H2O** (`B3_standalone_h2o`) | 50.0%–55.6% | 0.0% (`0.1654`) | 15.6%–21.9% | 78.5% | **24.03 tok/s** *(up from 13.74, `1.75x`)* |
 | **Standalone Lexico** (`B3_standalone_lexico`) | **100.0%** | 0.0% (`0.0122`) | 9.4%–12.5% | **81.6%** | **13.50 tok/s** *(up from 4.67, `2.89x`)* |
-| **StoikovKV Hybrid** (`B4_stoikovkv_hybrid`) | **100.0%** | **100.0%** (`1.0000`) | **43.8%** *(`3.5x` over static)* | **78.8%** | **19.33 tok/s** *(up from 13.27, `1.46x`)* |
+| **StoikovKV Hybrid** (`B4_stoikovkv_hybrid`) | **100.0%** | **100.0%** (`1.0000`) | **43.8%** *(historical pre-floor; **closed to `100.0%`** in `v0.3.0`)* | **78.8%** | **19.33 tok/s** *(up from 13.27, `1.46x`)* |
+
+> **v0.3.0 Update (`2026-12-05`):** The `43.8%` 7B `multi_fact_qa` gap above was caused by geometric prefill decay underflow and has been **closed to `100.0%`** on both `Qwen2.5-1.5B` and `Qwen2.5-7B` via the bounded prefill decay floor (`decay_scale = max(16.0, n_over / 4.0)`, `min=0.35`, Anchor Shield `score >= 60.0` in `src/stoikov_kv/cache.py:L1256–L1264`). See [`03_CLIENT_PROOF_AND_VLLM_BENCHMARK.md`](./03_CLIENT_PROOF_AND_VLLM_BENCHMARK.md) for the complete real pretrained WikiText-103 (`1.5B: 8.827→9.368`, `7B: 6.431→6.970`), LongBench (`100%`), and native `vLLM 0.27.1` vs. `stoikov_native_v4_triton_cg` (`369.4 tok/s`, `100%` Goodput, `85%` KV saved) benchmarks.
 
 ---
 
@@ -244,9 +246,9 @@ Evaluated on `NVIDIA GeForce RTX 4060 Laptop GPU` (`s = 16` atoms, `head_dim = 1
 
 | Sequence Length ($N$) | PyTorch Eager Latency (Temp VRAM) | Fused Triton Latency (Temp VRAM) | Kernel Speedup | Temp VRAM Reduction | Reconstruction Cosine vs. PyTorch |
 |---:|---:|---:|---:|---:|---:|
-| **1,024** | `0.097 ms` (`+16.75 MB`) | **`0.070 ms`** (`+0.50 MB`) | **1.38$\times$** | **33.5$\times$ less** | `1.0000000` (1 ULP FP16) |
-| **4,096** | `0.621 ms` (`+67.00 MB`) | **`0.072 ms`** (`+2.00 MB`) | **8.68$\times$** | **33.5$\times$ less** | `1.0000000` (1 ULP FP16) |
-| **16,384** | `2.500 ms` (`+268.12 MB`) | **`0.095 ms`** (`+8.00 MB`) | **26.20$\times$** | **33.5$\times$ less** | `1.0000000` (1 ULP FP16) |
+| **1,024** | `0.097 ms` (`+16.75 MB`) | **`0.070 ms`** (`+0.50 MB`) | **1.38×** | **33.5× less** | `1.0000000` (1 ULP FP16) |
+| **4,096** | `0.621 ms` (`+67.00 MB`) | **`0.072 ms`** (`+2.00 MB`) | **8.68×** | **33.5× less** | `1.0000000` (1 ULP FP16) |
+| **16,384** | `2.500 ms` (`+268.12 MB`) | **`0.095 ms`** (`+8.00 MB`) | **26.20×** | **33.5× less** | `1.0000000` (1 ULP FP16) |
 
 - **End-to-End 28-Layer Standalone GQA (`1.5B` FP16 @ `ctx = 4,096, gen = 128`):**
   - `standalone_lexico`: **`5.49 -> 19.47 tok/s` (`3.55x` faster)** at `81.6%` KV savings

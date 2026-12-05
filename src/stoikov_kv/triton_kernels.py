@@ -5,10 +5,11 @@ Supports NVIDIA (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`), AMD ROCm (`
 
 from __future__ import annotations
 
+import math
 import os
 import platform
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from ._security import ensure_secure_triton_cache_dir
 
@@ -29,6 +30,7 @@ __all__ = [
     "HAS_TRITON", "GPUHardwareProfile", "can_use_triton", "detect_gpu_profile",
     "simulate_hardware_profile", "select_kernel_config", "triton_lexico_reconstruct",
     "triton_fused_kv_lexico_materialize", "triton_fused_write_probe",
+    "triton_fused_lexico_sdpa", "CUDAGraphDecodeRunner",
 ]
 
 
@@ -473,6 +475,233 @@ if HAS_TRITON:
             score = tl.where((sink_tokens > 0) & ((start_pos + offs_t) < sink_tokens), score + sink_bonus, score)
             tl.store(out_ptr + b_idx * stride_ob + h_idx * stride_oh + offs_t * stride_ot, score, mask=mask_t)
 
+    @triton.jit
+    def _fused_lexico_sdpa_kernel(
+        q_ptr, k_idx_ptr, k_val_ptr, k_sc_ptr, v_idx_ptr, v_val_ptr, v_sc_ptr,
+        dict_ptr, loc_k_ptr, loc_v_ptr, cos_ptr, sin_ptr,
+        out_ptr, part_m_ptr, part_l_ptr,
+        h_q, h_kv, gqa_group, t_hist, t_local, split_size, num_splits, m_atoms, n_atoms, half_dim, sm_scale,
+        stride_qb, stride_qh, stride_qd,
+        stride_kib, stride_kih, stride_kit, stride_kis,
+        stride_kvb, stride_kvh, stride_kvt, stride_kvs,
+        stride_ksb, stride_ksh, stride_kst,
+        stride_vib, stride_vih, stride_vit, stride_vis,
+        stride_vvb, stride_vvh, stride_vvt, stride_vvs,
+        stride_vsb, stride_vsh, stride_vst,
+        stride_da, stride_dd,
+        stride_lkb, stride_lkh, stride_lkt, stride_lkd,
+        stride_lvb, stride_lvh, stride_lvt, stride_lvd,
+        stride_ct, stride_cd,
+        stride_ob, stride_oh, stride_os, stride_od,
+        stride_mb, stride_mh, stride_ms,
+        BLOCK_N: tl.constexpr, BLOCK_HALF: tl.constexpr, GQA_PAD: tl.constexpr,
+        HAS_K_SCALE: tl.constexpr, HAS_V_SCALE: tl.constexpr,
+        APPLY_ROPE: tl.constexpr, HAS_LOCAL: tl.constexpr, CONTIG_DICT: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        EVICT_SHARED: tl.constexpr, EVICT_STREAM: tl.constexpr,
+    ):
+        """
+        Split-K + GQA-Group-Shared Zero-HBM-Materialization FlashDecoding over sparse Lexico-compressed KV
+        + optional local FP16 window.
+        Grid: `(B * H_kv, num_splits)`. Loads all `gqa_group` queries per KV head once into SRAM,
+        reconstructs each compressed K/V tile ONCE per KV head (eliminating `gqa_group`x redundant gathers),
+        and computes online softmax via tiled `tl.dot`.
+        When `SPLIT_K=False` (`num_splits == 1`), normalizes and writes directly to `out_ptr`.
+        When `SPLIT_K=True` (`num_splits > 1`), writes unnormalized `(acc, m_i, l_i)` for Stage-2 reduction.
+        """
+        pid_bhkv = tl.program_id(0)
+        pid_split = tl.program_id(1)
+        b_idx = pid_bhkv // h_kv
+        hkv_idx = pid_bhkv % h_kv
+
+        offs_g = tl.arange(0, GQA_PAD)
+        mask_g = offs_g < gqa_group
+        hq_indices = hkv_idx * gqa_group + offs_g
+
+        offs_h = tl.arange(0, BLOCK_HALF)
+        if CONTIG_DICT:
+            offs_h = tl.max_contiguous(tl.multiple_of(offs_h, BLOCK_HALF), BLOCK_HALF)
+        mask_h = offs_h < half_dim
+        mask_gh = mask_g[:, None] & mask_h[None, :]
+
+        q_base = q_ptr + b_idx * stride_qb + hq_indices[:, None] * stride_qh
+        q_lo = tl.load(q_base + offs_h[None, :] * stride_qd, mask=mask_gh, other=0.0).to(tl.float16)
+        q_hi = tl.load(q_base + (offs_h[None, :] + half_dim) * stride_qd, mask=mask_gh, other=0.0).to(tl.float16)
+
+        m_i = tl.full([GQA_PAD], -1.0e30, dtype=tl.float32)
+        l_i = tl.zeros([GQA_PAD], dtype=tl.float32)
+        acc_lo = tl.zeros([GQA_PAD, BLOCK_HALF], dtype=tl.float32)
+        acc_hi = tl.zeros([GQA_PAD, BLOCK_HALF], dtype=tl.float32)
+
+        d_rs = (2 * BLOCK_HALF) if CONTIG_DICT else stride_da
+        d_cs = 1 if CONTIG_DICT else stride_dd
+        offs_n_rel = tl.arange(0, BLOCK_N)
+
+        t_total = t_hist + (t_local if HAS_LOCAL else 0)
+        split_start = pid_split * split_size
+        split_end = tl.minimum(split_start + split_size, t_total)
+
+        # Pass 1: Compressed Lexico history in [hist_start, hist_end)
+        hist_start = tl.minimum(split_start, t_hist)
+        hist_end = tl.minimum(split_end, t_hist)
+
+        k_idx_head = k_idx_ptr + b_idx * stride_kib + hkv_idx * stride_kih
+        k_val_head = k_val_ptr + b_idx * stride_kvb + hkv_idx * stride_kvh
+        v_idx_head = v_idx_ptr + b_idx * stride_vib + hkv_idx * stride_vih
+        v_val_head = v_val_ptr + b_idx * stride_vvb + hkv_idx * stride_vvh
+        if HAS_K_SCALE:
+            k_sc_head = k_sc_ptr + b_idx * stride_ksb + hkv_idx * stride_ksh
+        if HAS_V_SCALE:
+            v_sc_head = v_sc_ptr + b_idx * stride_vsb + hkv_idx * stride_vsh
+
+        for start_t in range(hist_start, hist_end, BLOCK_N):
+            offs_t = start_t + offs_n_rel
+            mask_t = offs_t < hist_end
+            mask_th = mask_t[:, None] & mask_h[None, :]
+
+            k_lo = tl.zeros([BLOCK_N, BLOCK_HALF], dtype=tl.float32)
+            k_hi = tl.zeros([BLOCK_N, BLOCK_HALF], dtype=tl.float32)
+            for k_step in range(m_atoms):
+                a_idx = tl.load(k_idx_head + offs_t * stride_kit + k_step * stride_kis, mask=mask_t, other=0, eviction_policy=EVICT_STREAM).to(tl.int32)
+                c_val = tl.load(k_val_head + offs_t * stride_kvt + k_step * stride_kvs, mask=mask_t, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float32)
+                valid_a = (a_idx >= 0) & (a_idx < n_atoms)
+                safe_a = tl.where(valid_a, a_idx, 0)
+                c_val = tl.where(valid_a, c_val, 0.0)
+                base_d = dict_ptr + safe_a[:, None] * d_rs
+                k_lo += tl.load(base_d + offs_h[None, :] * d_cs, mask=mask_th, other=0.0, eviction_policy=EVICT_SHARED).to(tl.float32) * c_val[:, None]
+                k_hi += tl.load(base_d + (offs_h[None, :] + half_dim) * d_cs, mask=mask_th, other=0.0, eviction_policy=EVICT_SHARED).to(tl.float32) * c_val[:, None]
+
+            if HAS_K_SCALE:
+                ksc = tl.load(k_sc_head + offs_t * stride_kst, mask=mask_t, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float32)
+                k_lo = k_lo * ksc[:, None]
+                k_hi = k_hi * ksc[:, None]
+            if APPLY_ROPE:
+                rc = tl.load(cos_ptr + offs_t[:, None] * stride_ct + offs_h[None, :] * stride_cd, mask=mask_th, other=1.0, eviction_policy=EVICT_SHARED).to(tl.float32)
+                rs = tl.load(sin_ptr + offs_t[:, None] * stride_ct + offs_h[None, :] * stride_cd, mask=mask_th, other=0.0, eviction_policy=EVICT_SHARED).to(tl.float32)
+                k_lo_r = k_lo * rc - k_hi * rs
+                k_hi_r = k_hi * rc + k_lo * rs
+                k_lo, k_hi = k_lo_r, k_hi_r
+
+            # [GQA_PAD, BLOCK_HALF] @ [BLOCK_HALF, BLOCK_N] -> [GQA_PAD, BLOCK_N] on FP16 Tensor Cores (FP32 accum)
+            qk = (
+                tl.dot(q_lo, tl.trans(k_lo.to(tl.float16)), out_dtype=tl.float32)
+                + tl.dot(q_hi, tl.trans(k_hi.to(tl.float16)), out_dtype=tl.float32)
+            ) * sm_scale
+            qk = tl.where(mask_t[None, :], qk, -1.0e30)
+
+            m_blk = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_blk)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(mask_t[None, :], tl.exp(qk - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+
+            v_lo = tl.zeros([BLOCK_N, BLOCK_HALF], dtype=tl.float32)
+            v_hi = tl.zeros([BLOCK_N, BLOCK_HALF], dtype=tl.float32)
+            for k_step in range(m_atoms):
+                a_idx = tl.load(v_idx_head + offs_t * stride_vit + k_step * stride_vis, mask=mask_t, other=0, eviction_policy=EVICT_STREAM).to(tl.int32)
+                c_val = tl.load(v_val_head + offs_t * stride_vvt + k_step * stride_vvs, mask=mask_t, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float32)
+                valid_a = (a_idx >= 0) & (a_idx < n_atoms)
+                safe_a = tl.where(valid_a, a_idx, 0)
+                c_val = tl.where(valid_a, c_val, 0.0)
+                base_d = dict_ptr + safe_a[:, None] * d_rs
+                v_lo += tl.load(base_d + offs_h[None, :] * d_cs, mask=mask_th, other=0.0, eviction_policy=EVICT_SHARED).to(tl.float32) * c_val[:, None]
+                v_hi += tl.load(base_d + (offs_h[None, :] + half_dim) * d_cs, mask=mask_th, other=0.0, eviction_policy=EVICT_SHARED).to(tl.float32) * c_val[:, None]
+
+            if HAS_V_SCALE:
+                vsc = tl.load(v_sc_head + offs_t * stride_vst, mask=mask_t, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float32)
+                v_lo = v_lo * vsc[:, None]
+                v_hi = v_hi * vsc[:, None]
+
+            p_f16 = p.to(tl.float16)
+            acc_lo = acc_lo * alpha[:, None] + tl.dot(p_f16, v_lo.to(tl.float16), out_dtype=tl.float32)
+            acc_hi = acc_hi * alpha[:, None] + tl.dot(p_f16, v_hi.to(tl.float16), out_dtype=tl.float32)
+            m_i = m_new
+
+        # Pass 2: Optional uncompressed local FP16 sliding window in [loc_start, loc_end)
+        if HAS_LOCAL:
+            loc_start = tl.maximum(split_start - t_hist, 0)
+            loc_end = tl.maximum(split_end - t_hist, 0)
+            lk_head = loc_k_ptr + b_idx * stride_lkb + hkv_idx * stride_lkh
+            lv_head = loc_v_ptr + b_idx * stride_lvb + hkv_idx * stride_lvh
+            for start_l in range(loc_start, loc_end, BLOCK_N):
+                offs_l = start_l + offs_n_rel
+                mask_l = offs_l < loc_end
+                mask_lh = mask_l[:, None] & mask_h[None, :]
+                lk_base = lk_head + offs_l[:, None] * stride_lkt
+                lk_lo = tl.load(lk_base + offs_h[None, :] * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
+                lk_hi = tl.load(lk_base + (offs_h[None, :] + half_dim) * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
+
+                qk = (
+                    tl.dot(q_lo, tl.trans(lk_lo), out_dtype=tl.float32)
+                    + tl.dot(q_hi, tl.trans(lk_hi), out_dtype=tl.float32)
+                ) * sm_scale
+                qk = tl.where(mask_l[None, :], qk, -1.0e30)
+                m_blk = tl.max(qk, axis=1)
+                m_new = tl.maximum(m_i, m_blk)
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(mask_l[None, :], tl.exp(qk - m_new[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+
+                lv_base = lv_head + offs_l[:, None] * stride_lvt
+                lv_lo = tl.load(lv_base + offs_h[None, :] * stride_lvd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
+                lv_hi = tl.load(lv_base + (offs_h[None, :] + half_dim) * stride_lvd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
+                p_f16 = p.to(tl.float16)
+                acc_lo = acc_lo * alpha[:, None] + tl.dot(p_f16, lv_lo, out_dtype=tl.float32)
+                acc_hi = acc_hi * alpha[:, None] + tl.dot(p_f16, lv_hi, out_dtype=tl.float32)
+                m_i = m_new
+
+        out_base = out_ptr + b_idx * stride_ob + hq_indices[:, None] * stride_oh + pid_split * stride_os
+        if SPLIT_K:
+            tl.store(out_base + offs_h[None, :] * stride_od, acc_lo, mask=mask_gh)
+            tl.store(out_base + (offs_h[None, :] + half_dim) * stride_od, acc_hi, mask=mask_gh)
+            ml_off = b_idx * stride_mb + hq_indices * stride_mh + pid_split * stride_ms
+            tl.store(part_m_ptr + ml_off, m_i, mask=mask_g)
+            tl.store(part_l_ptr + ml_off, l_i, mask=mask_g)
+        else:
+            inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+            tl.store(out_base + offs_h[None, :] * stride_od, acc_lo * inv_l[:, None], mask=mask_gh)
+            tl.store(out_base + (offs_h[None, :] + half_dim) * stride_od, acc_hi * inv_l[:, None], mask=mask_gh)
+
+    @triton.jit
+    def _fused_lexico_sdpa_reduce_kernel(
+        part_o_ptr, part_m_ptr, part_l_ptr, out_ptr,
+        h_q, num_splits, half_dim,
+        stride_pob, stride_poh, stride_pos, stride_pod,
+        stride_mb, stride_mh, stride_ms,
+        stride_ob, stride_oh, stride_od,
+        SPLITS_PAD: tl.constexpr, BLOCK_HALF: tl.constexpr,
+    ):
+        """Stage-2 log-sum-exp reduction across Split-K FlashDecoding partitions."""
+        pid_bh = tl.program_id(0)
+        b_idx = pid_bh // h_q
+        hq_idx = pid_bh % h_q
+
+        offs_s = tl.arange(0, SPLITS_PAD)
+        mask_s = offs_s < num_splits
+        offs_h = tl.arange(0, BLOCK_HALF)
+        mask_h = offs_h < half_dim
+        mask_sh = mask_s[:, None] & mask_h[None, :]
+
+        ml_base = b_idx * stride_mb + hq_idx * stride_mh + offs_s * stride_ms
+        m_s = tl.load(part_m_ptr + ml_base, mask=mask_s, other=-1.0e30).to(tl.float32)
+        l_s = tl.load(part_l_ptr + ml_base, mask=mask_s, other=0.0).to(tl.float32)
+
+        m_global = tl.max(m_s, axis=0)
+        scale_s = tl.where(mask_s & (l_s > 0.0), tl.exp(m_s - m_global), 0.0)
+        l_global = tl.sum(l_s * scale_s, axis=0)
+        inv_l = tl.where(l_global > 0.0, 1.0 / l_global, 0.0)
+
+        po_base = part_o_ptr + b_idx * stride_pob + hq_idx * stride_poh + offs_s[:, None] * stride_pos
+        po_lo = tl.load(po_base + offs_h[None, :] * stride_pod, mask=mask_sh, other=0.0).to(tl.float32)
+        po_hi = tl.load(po_base + (offs_h[None, :] + half_dim) * stride_pod, mask=mask_sh, other=0.0).to(tl.float32)
+
+        out_lo = tl.sum(po_lo * scale_s[:, None], axis=0) * inv_l
+        out_hi = tl.sum(po_hi * scale_s[:, None], axis=0) * inv_l
+
+        out_base = out_ptr + b_idx * stride_ob + hq_idx * stride_oh
+        tl.store(out_base + offs_h * stride_od, out_lo, mask=mask_h)
+        tl.store(out_base + (offs_h + half_dim) * stride_od, out_hi, mask=mask_h)
+
 
 def _unwrap_values_and_scale(values: torch.Tensor, scale: Optional[torch.Tensor]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     raw = torch.Tensor._make_subclass(torch.Tensor, values) if type(values) is not torch.Tensor else values
@@ -679,3 +908,201 @@ def triton_fused_write_probe(
         EVICT_SHARED=cfg["evict_shared"], EVICT_STREAM=cfg["evict_stream"], **cfg["launch_kwargs"],
     )
     return out
+
+
+def triton_fused_lexico_sdpa(
+    q: torch.Tensor,
+    k_idx: torch.Tensor,
+    k_val: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
+    v_idx: torch.Tensor,
+    v_val: torch.Tensor,
+    v_scale: Optional[torch.Tensor],
+    d_layer_t: torch.Tensor,
+    local_k: Optional[torch.Tensor] = None,
+    local_v: Optional[torch.Tensor] = None,
+    active_atoms: Optional[int] = None,
+    rope_cos: Optional[torch.Tensor] = None,
+    rope_sin: Optional[torch.Tensor] = None,
+    sm_scale: Optional[float] = None,
+    num_splits: Optional[int] = None,
+) -> torch.Tensor:
+    """
+    Split-K + GQA-Group-Shared Zero-HBM-Materialization FlashDecoding over sparse Lexico-compressed KV
+    + optional local FP16 window.
+    Computes `SDPA(q, K_reconstructed, V_reconstructed)` for single-token decode `q: [B, H_q, 1, D]`
+    with GQA sharing (`H_q % H_kv == 0`) directly in SRAM registers without allocating `[B, H_kv, T, D]`.
+    """
+    if q.ndim != 4 or int(q.shape[2]) != 1:
+        raise ValueError(f"triton_fused_lexico_sdpa expects decode q [B, H_q, 1, D], got {tuple(q.shape)}.")
+    bsz, h_q, _, head_dim = map(int, q.shape)
+    _, h_kv, t_hist, s_total = map(int, k_idx.shape)
+    if h_kv <= 0 or h_q % h_kv != 0:
+        raise ValueError(f"GQA mismatch: h_q={h_q} must be divisible by h_kv={h_kv}.")
+    gqa_group = h_q // h_kv
+    scale_f = float(1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
+
+    k_raw, k_sc = _unwrap_values_and_scale(k_val, k_scale)
+    v_raw, v_sc = _unwrap_values_and_scale(v_val, v_scale)
+    s_eff = min(s_total, int(v_idx.shape[-1]), int(k_raw.shape[-1]), int(v_raw.shape[-1]))
+    m = s_eff if active_atoms is None else max(0, min(int(active_atoms), s_eff))
+    n_atoms = int(d_layer_t.shape[0])
+    half_dim = head_dim // 2
+
+    has_local = local_k is not None and local_v is not None and int(local_k.shape[-2]) > 0
+    t_local = int(local_k.shape[-2]) if has_local else 0
+    t_total = t_hist + t_local
+    if bsz == 0 or h_q == 0 or t_total == 0:
+        return torch.zeros_like(q)
+
+    apply_rope = rope_cos is not None and rope_sin is not None and t_hist > 0
+    rope_bounds_ok = (
+        not apply_rope
+        or (int(rope_cos.shape[0]) >= t_hist and int(rope_cos.shape[1]) >= half_dim
+            and int(rope_sin.shape[0]) >= t_hist and int(rope_sin.shape[1]) >= half_dim)
+    )
+    if not can_use_triton(q) or head_dim % 2 != 0 or m == 0 or n_atoms == 0 or not rope_bounds_ok:
+        k_full, v_full = triton_fused_kv_lexico_materialize(
+            k_idx, k_raw, k_sc, v_idx, v_raw, v_sc, d_layer_t,
+            local_k=local_k, local_v=local_v, active_atoms=m,
+            rope_cos=rope_cos, rope_sin=rope_sin, out_dtype=q.dtype,
+        )
+        if gqa_group > 1:
+            k_full = k_full.repeat_interleave(gqa_group, dim=1)
+            v_full = v_full.repeat_interleave(gqa_group, dim=1)
+        return F.scaled_dot_product_attention(q, k_full, v_full, scale=scale_f)
+
+    q_3d = q.squeeze(2)  # [B, H_q, D]
+    out_3d = torch.empty_like(q_3d)
+    has_k_sc, has_v_sc = k_sc is not None, v_sc is not None
+    k_sc_3d = (k_sc.squeeze(-1) if k_sc.ndim == 4 else k_sc) if has_k_sc else d_layer_t
+    v_sc_3d = (v_sc.squeeze(-1) if v_sc.ndim == 4 else v_sc) if has_v_sc else d_layer_t
+    ks_strides = k_sc_3d.stride() if has_k_sc else (0, 0, 0)
+    vs_strides = v_sc_3d.stride() if has_v_sc else (0, 0, 0)
+    c_ptr, s_ptr = (rope_cos, rope_sin) if apply_rope else (d_layer_t, d_layer_t)
+    stride_ct, stride_cd = (rope_cos.stride(0), rope_cos.stride(1)) if apply_rope else (0, 0)
+    lk_ptr, lv_ptr = (local_k, local_v) if has_local else (d_layer_t, d_layer_t)
+    lk_strides = local_k.stride() if has_local else (0, 0, 0, 0)
+    lv_strides = local_v.stride() if has_local else (0, 0, 0, 0)
+
+    cfg = _cached_live_config(q.device, "fused_kv_materialize", bsz * h_kv * t_total, head_dim, d_layer_t.data_ptr() % 16 == 0)
+    block_n = min(32, max(16, cfg["BLOCK_N"]))
+    block_half = max(16, _next_pow2(half_dim))
+    gqa_pad = max(16, _next_pow2(gqa_group))
+    contig_dict = (d_layer_t.stride(1) == 1) and (d_layer_t.stride(0) == head_dim) and (half_dim == block_half)
+
+    # Choose Split-K partitions to saturate SMs without over-splitting tiny sequences.
+    if num_splits is None:
+        sm_count = max(1, int(detect_gpu_profile(q.device).multiprocessor_count))
+        target_ctas = max(sm_count * 4, 64)
+        max_useful_splits = max(1, t_total // (block_n * 4))
+        desired_splits = max(1, (target_ctas + max(1, bsz * h_kv) - 1) // max(1, bsz * h_kv))
+        eff_splits = min(64, max_useful_splits, desired_splits)
+    else:
+        eff_splits = max(1, min(64, int(num_splits)))
+
+    # Align split_size to a multiple of block_n so every partition processes full tiles.
+    raw_split = (t_total + eff_splits - 1) // eff_splits
+    split_size = ((raw_split + block_n - 1) // block_n) * block_n
+    eff_splits = max(1, (t_total + split_size - 1) // split_size)
+    use_split_k = eff_splits > 1
+
+    if use_split_k:
+        part_o = torch.empty((bsz, h_q, eff_splits, head_dim), device=q.device, dtype=torch.float32)
+        part_m = torch.empty((bsz, h_q, eff_splits), device=q.device, dtype=torch.float32)
+        part_l = torch.empty((bsz, h_q, eff_splits), device=q.device, dtype=torch.float32)
+        stage1_out = part_o
+        s1_strides = part_o.stride()
+        ml_strides = part_m.stride()
+    else:
+        part_m = d_layer_t
+        part_l = d_layer_t
+        stage1_out = out_3d.unsqueeze(2)  # [B, H_q, 1, D] zero-copy view
+        s1_strides = stage1_out.stride()
+        ml_strides = (0, 0, 0)
+
+    _fused_lexico_sdpa_kernel[(bsz * h_kv, eff_splits)](
+        q_3d, k_idx, k_raw, k_sc_3d, v_idx, v_raw, v_sc_3d,
+        d_layer_t, lk_ptr, lv_ptr, c_ptr, s_ptr,
+        stage1_out, part_m, part_l,
+        h_q, h_kv, gqa_group, t_hist, t_local, split_size, eff_splits, m, n_atoms, half_dim, scale_f,
+        *q_3d.stride(),
+        *k_idx.stride(), *k_raw.stride(), *ks_strides,
+        *v_idx.stride(), *v_raw.stride(), *vs_strides,
+        *d_layer_t.stride(), *lk_strides, *lv_strides,
+        stride_ct, stride_cd,
+        *s1_strides,
+        *ml_strides,
+        BLOCK_N=block_n, BLOCK_HALF=block_half, GQA_PAD=gqa_pad,
+        HAS_K_SCALE=has_k_sc, HAS_V_SCALE=has_v_sc,
+        APPLY_ROPE=apply_rope, HAS_LOCAL=has_local, CONTIG_DICT=contig_dict,
+        SPLIT_K=use_split_k,
+        EVICT_SHARED=cfg["evict_shared"], EVICT_STREAM=cfg["evict_stream"], **cfg["launch_kwargs"],
+    )
+
+    if use_split_k:
+        splits_pad = max(16, _next_pow2(eff_splits))
+        _fused_lexico_sdpa_reduce_kernel[(bsz * h_q,)](
+            part_o, part_m, part_l, out_3d,
+            h_q, eff_splits, half_dim,
+            *part_o.stride(), *part_m.stride(), *out_3d.stride(),
+            SPLITS_PAD=splits_pad, BLOCK_HALF=block_half,
+            num_warps=4,
+        )
+
+    return out_3d.unsqueeze(2)
+
+
+class CUDAGraphDecodeRunner:
+    """
+    Reusable CUDA Graph capture & replay wrapper for fixed-shape decode / draft forward passes.
+    Eliminates per-kernel Python/CUDA host dispatch latency (`~15-30 us/kernel`) when tensor
+    shapes and memory addresses remain static across decode iterations.
+    Falls back cleanly to eager execution on CPU or when input shape/dtype mismatches the capture.
+    """
+
+    def __init__(self, fn: Callable[[torch.Tensor], torch.Tensor], warmup_steps: int = 3) -> None:
+        self._fn = fn
+        self._warmup_steps = max(1, int(warmup_steps))
+        self._graph: Optional[Any] = None
+        self._static_in: Optional[torch.Tensor] = None
+        self._static_out: Optional[torch.Tensor] = None
+        self._captured: bool = False
+
+    @property
+    def is_captured(self) -> bool:
+        return self._captured
+
+    def capture(self, sample_input: torch.Tensor) -> None:
+        if not sample_input.is_cuda or not torch.cuda.is_available():
+            self._captured = False
+            return
+        self._static_in = sample_input.detach().clone()
+        stream = torch.cuda.Stream(device=sample_input.device)
+        stream.wait_stream(torch.cuda.current_stream(device=sample_input.device))
+        with torch.cuda.stream(stream):
+            for _ in range(self._warmup_steps):
+                _ = self._fn(self._static_in)
+        torch.cuda.current_stream(device=sample_input.device).wait_stream(stream)
+        torch.cuda.synchronize(device=sample_input.device)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            self._static_out = self._fn(self._static_in)
+        self._graph = g
+        self._captured = True
+
+    def run(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            not self._captured
+            or self._graph is None
+            or self._static_in is None
+            or self._static_out is None
+            or x.shape != self._static_in.shape
+            or x.dtype != self._static_in.dtype
+            or x.device != self._static_in.device
+        ):
+            return self._fn(x)
+        self._static_in.copy_(x)
+        self._graph.replay()
+        return self._static_out

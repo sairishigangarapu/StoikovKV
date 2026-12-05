@@ -222,6 +222,9 @@ def _quantize_rows_int8_gpu(
     return torch.cat(q_chunks, dim=0).contiguous(), torch.cat(s_chunks, dim=0).contiguous()
 
 
+_HAS_F_RMS_NORM = hasattr(F, "rms_norm")
+
+
 class _InklingRMSNorm(nn.Module):
     def __init__(self, weight: torch.Tensor, eps: float = 1e-6) -> None:
         super().__init__()
@@ -229,6 +232,8 @@ class _InklingRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _HAS_F_RMS_NORM:
+            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
         xf = x.float()
         return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight.float()).to(x.dtype)
 
@@ -245,6 +250,7 @@ class _InklingLoopedAttention(nn.Module):
         o_proj: nn.Linear,
         gate_proj: Optional[nn.Linear],
         rope_getter: Any,
+        qkvg_weight: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
@@ -259,12 +265,38 @@ class _InklingLoopedAttention(nn.Module):
         self.o_proj = o_proj
         self.gate_proj = gate_proj
         self._get_rope = rope_getter
+        self._qkvg_weight: Optional[torch.Tensor] = qkvg_weight
+        self._q_out = int(q_proj.out_features)
+        self._k_out = int(k_proj.out_features)
+        self._v_out = int(v_proj.out_features)
+        self._g_out = int(gate_proj.out_features) if gate_proj is not None else 0
 
     def forward(self, hidden_states: torch.Tensor, past_key_value: Optional[Any] = None) -> torch.Tensor:
         bsz, q_len, _ = hidden_states.shape
-        q = self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(hidden_states).view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(hidden_states).view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+        gate_out: Optional[torch.Tensor] = None
+        use_fused_qkvg = (
+            self._qkvg_weight is not None
+            and not self.q_proj._forward_hooks
+            and not self.k_proj._forward_hooks
+            and not self.v_proj._forward_hooks
+            and (self.gate_proj is None or not self.gate_proj._forward_hooks)
+        )
+        if use_fused_qkvg:
+            assert self._qkvg_weight is not None
+            qkvg = F.linear(hidden_states, self._qkvg_weight)
+            if self._g_out > 0:
+                q_lin, k_lin, v_lin, gate_out = qkvg.split(
+                    (self._q_out, self._k_out, self._v_out, self._g_out), dim=-1
+                )
+            else:
+                q_lin, k_lin, v_lin = qkvg.split((self._q_out, self._k_out, self._v_out), dim=-1)
+            q = q_lin.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k_lin.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+            v = v_lin.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+        else:
+            q = self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k = self.k_proj(hidden_states).view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+            v = self.v_proj(hidden_states).view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
 
         past_seen = int(past_key_value.get_seq_length(self.layer_idx)) if past_key_value is not None else 0
         cos, sin = self._get_rope(past_seen, q_len, hidden_states.device, hidden_states.dtype)
@@ -290,7 +322,8 @@ class _InklingLoopedAttention(nn.Module):
 
         flat = attn_out.transpose(1, 2).contiguous().view(bsz, q_len, self.num_heads * self.head_dim)
         if self.gate_proj is not None:
-            flat = flat * torch.sigmoid(self.gate_proj(hidden_states))
+            g_act = gate_out if gate_out is not None else self.gate_proj(hidden_states)
+            flat = flat * torch.sigmoid(g_act)
         return self.o_proj(flat)
 
 
@@ -362,19 +395,40 @@ class Inkling2LoopForCausalLM(nn.Module):
             wo = _read_safetensor_tensor(main_st, hdr, hdr_end, file_sz, p + "attn.wo_ud.weight", self._device, dtype)
             g_key = p + "attn.gate_attn.weight"
             wg = _read_safetensor_tensor(main_st, hdr, hdr_end, file_sz, g_key, self._device, dtype) if g_key in hdr else None
+            # Pack [W_q; W_k; W_v; (W_g)] into ONE contiguous matrix per physical layer (zero extra VRAM:
+            # individual nn.Linear weights are zero-copy row slices over qkvg_w for 100% hook compatibility).
+            q_out, k_out, v_out = int(wq.shape[0]), int(wk.shape[0]), int(wv.shape[0])
+            if wg is not None:
+                g_out = int(wg.shape[0])
+                qkvg_w = torch.cat([wq, wk, wv, wg], dim=0).contiguous()
+                del wq, wk, wv, wg
+                wq_p = nn.Parameter(qkvg_w[:q_out], requires_grad=False)
+                wk_p = nn.Parameter(qkvg_w[q_out : q_out + k_out], requires_grad=False)
+                wv_p = nn.Parameter(qkvg_w[q_out + k_out : q_out + k_out + v_out], requires_grad=False)
+                wg_p: Optional[nn.Parameter] = nn.Parameter(
+                    qkvg_w[q_out + k_out + v_out : q_out + k_out + v_out + g_out], requires_grad=False
+                )
+            else:
+                qkvg_w = torch.cat([wq, wk, wv], dim=0).contiguous()
+                del wq, wk, wv
+                wq_p = nn.Parameter(qkvg_w[:q_out], requires_grad=False)
+                wk_p = nn.Parameter(qkvg_w[q_out : q_out + k_out], requires_grad=False)
+                wv_p = nn.Parameter(qkvg_w[q_out + k_out : q_out + k_out + v_out], requires_grad=False)
+                wg_p = None
             phys_weights.append((
                 nw,
-                nn.Parameter(wq, requires_grad=False),
-                nn.Parameter(wk, requires_grad=False),
-                nn.Parameter(wv, requires_grad=False),
+                wq_p,
+                wk_p,
+                wv_p,
                 nn.Parameter(wo, requires_grad=False),
-                nn.Parameter(wg, requires_grad=False) if wg is not None else None,
+                wg_p,
+                qkvg_w,
             ))
 
         schedule = list(range(0, 6)) + list(range(6, 18)) * 3 + list(range(18, 24))
         blocks: List[_InklingDecoderBlock] = []
         for app_idx, p_idx in enumerate(schedule):
-            nw, wq_p, wk_p, wv_p, wo_p, wg_p = phys_weights[p_idx]
+            nw, wq_p, wk_p, wv_p, wo_p, wg_p, qkvg_w = phys_weights[p_idx]
             q_lin = nn.Linear(2304, 3072, bias=False, device="meta")
             k_lin = nn.Linear(2304, 1024, bias=False, device="meta")
             v_lin = nn.Linear(2304, 1024, bias=False, device="meta")
@@ -384,7 +438,7 @@ class Inkling2LoopForCausalLM(nn.Module):
             if wg_p is not None:
                 g_lin = nn.Linear(2304, 3072, bias=False, device="meta")
                 g_lin.weight = wg_p
-            attn = _InklingLoopedAttention(app_idx, q_lin, k_lin, v_lin, o_lin, g_lin, self._slice_rope)
+            attn = _InklingLoopedAttention(app_idx, q_lin, k_lin, v_lin, o_lin, g_lin, self._slice_rope, qkvg_weight=qkvg_w)
             blocks.append(_InklingDecoderBlock(_InklingRMSNorm(nw), attn))
 
         self.model = nn.ModuleDict({"llm": nn.ModuleDict({"layers": nn.ModuleList(blocks)})})

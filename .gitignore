@@ -36,7 +36,7 @@ frontend.zip
 *.tsbuildinfo
 frontend/*.tsbuildinfo
 
-# Unrelated workspace binaries / slides
+# Unrelated workspace binaries / slides / local runtime state
 *.deb
 *.pptx
 *.docx
@@ -44,3 +44,8 @@ frontend/*.tsbuildinfo
 *.zip
 .DS_Store
 conference-latex-template*
+.env
+logs/
+run/
+.commandcode/
+Inference/

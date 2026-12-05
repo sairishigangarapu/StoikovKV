@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stoikov-inference-service"
+version = "1.0.0"
+description = "Adapter and supervisor service around the protected StoikovKV inference engine"
+requires-python = ">=3.10"
+dependencies = [
+  "pydantic>=2.6.0",
+  "pydantic-settings>=2.2.0",
+  "fastapi>=0.110.0",
+  "uvicorn>=0.29.0",
+  "psutil>=5.9.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+stoikov-inference = "stoikov_inference_service.service:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["stoikov_inference_service*"]

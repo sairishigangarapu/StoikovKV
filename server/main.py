@@ -9,6 +9,7 @@ import uvicorn
 
 from server.config import server_config
 from server.routes import generate as generate_router
+from server.routes import otel as otel_router
 from server.services.cache_manager import cache_manager
 from server.services.model_loader import create_cache_factory, load_model_and_tokenizer
 from stoikov_kv._security import is_trusted_host_header
@@ -185,6 +186,7 @@ app.add_middleware(
 app.add_middleware(SecurityGuardASGIMiddleware)
 
 app.include_router(generate_router.router, prefix="/api/v1")
+app.include_router(otel_router.router, prefix="/api/v1")
 
 
 if __name__ == "__main__":

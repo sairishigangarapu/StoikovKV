@@ -1,0 +1,12 @@
+{
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "backend": "cuda",
+  "arch": "sm_89",
+  "encode_1step_ms": 1.532,
+  "encode_1step_cos": 0.8121,
+  "spec_encode_ms": 5.176,
+  "spec_encode_cos": 0.8241,
+  "spec_encode_accept_rate": 0.4902,
+  "triton_probe_64tok_ms": 0.0738,
+  "triton_materialize_2k_ms": 1.2288
+}

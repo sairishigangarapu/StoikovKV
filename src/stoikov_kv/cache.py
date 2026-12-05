@@ -408,6 +408,8 @@ class StoikovKVCache(DynamicCache):
         cache_lexico_reconstructions: bool = False,
         hikvp_config: Optional[HiKVPConfig] = None,
         atlas_bank: Optional[Any] = None,
+        use_speculative_encode: bool = False,
+        speculative_residual_threshold: float = 0.45,
     ) -> None:
         # Initialize HF DynamicCache with config=None so DynamicCache does not allocate
         # duplicate uncompressed DynamicLayer objects across all layers.
@@ -417,6 +419,8 @@ class StoikovKVCache(DynamicCache):
         self.value_cache: List[torch.Tensor] = []
         self._seen_tokens: int = 0
         self.cache_lexico_reconstructions: bool = bool(cache_lexico_reconstructions)
+        self.use_speculative_encode: bool = bool(use_speculative_encode)
+        self.speculative_residual_threshold: float = float(speculative_residual_threshold)
         self._is_hf_model: bool = (
             model is not None and model.__class__.__name__ != "FallbackQwen2ForCausalLM"
         )
@@ -1250,9 +1254,12 @@ class StoikovKVCache(DynamicCache):
         if n_over > 1 and beta_t < 1.0:
             exps = torch.arange(n_over - 1, -1, -1, device=overflow_scores.device, dtype=torch.float32)
             if self._is_hf_model:
-                # Scale exponent per 16-token window so single-pass prefill does not underflow float32,
-                # while shielding high-rarity/sink anchors (score >= 60.0) from topic-shift eviction.
-                decay_vec = (beta_t ** (exps / 16.0)).view(1, 1, n_over)
+                # Normalize positional decay across the overflow chunk with a bounded floor (0.35)
+                # so recent topics keep a ~2.8x recency boost on HMM shifts without underflowing
+                # early multi-fact context/question tokens by 1e-24 during long prefills, while
+                # still shielding high-rarity/sink anchors (score >= 60.0).
+                decay_scale = max(16.0, float(n_over) / 4.0)
+                decay_vec = torch.clamp(beta_t ** (exps / decay_scale), min=0.35).view(1, 1, n_over)
                 is_anchor = overflow_scores >= 60.0
                 overflow_scores_decayed = torch.where(is_anchor, overflow_scores, overflow_scores * decay_vec)
             else:
@@ -1278,9 +1285,19 @@ class StoikovKVCache(DynamicCache):
             v_lex_sub = overflow_v[:, batched_lex_heads, :, :]  # [B, H_lex, n_over, D]
             k_lex_code = self._rope_rotate(k_lex_sub, overflow_pos, inverse=True)
             kv_stacked = torch.stack([k_lex_code, v_lex_sub], dim=0)  # [2, B, H_lex, n_over, D]
-            idx_all, val_all = self.codec.encode(
-                kv_stacked, layer_idx=layer_idx, s=s_budget, lambda1=self.lambda1, validate_finite=False
-            )
+            if self.use_speculative_encode:
+                idx_all, val_all, _ = self.codec.speculative_encode(
+                    kv_stacked,
+                    layer_idx=layer_idx,
+                    s=s_budget,
+                    lambda1=self.lambda1,
+                    residual_threshold=self.speculative_residual_threshold,
+                    validate_finite=False,
+                )
+            else:
+                idx_all, val_all = self.codec.encode(
+                    kv_stacked, layer_idx=layer_idx, s=s_budget, lambda1=self.lambda1, validate_finite=False
+                )
             raw_all = torch.Tensor._make_subclass(torch.Tensor, val_all)
             sc_all = val_all.scale
             for pos_i, h_i in enumerate(batched_lex_heads):
@@ -1364,12 +1381,30 @@ class StoikovKVCache(DynamicCache):
                     k_idx, k_val, v_idx, v_val = pre_encoded_lex[h_idx]
                 else:
                     k_h_code = self._rope_rotate(k_h, overflow_pos, inverse=True)
-                    k_idx, k_val = self.codec.encode(
-                        k_h_code, layer_idx=layer_idx, s=s_budget, lambda1=self.lambda1, validate_finite=False
-                    )
-                    v_idx, v_val = self.codec.encode(
-                        v_h, layer_idx=layer_idx, s=s_budget, lambda1=self.lambda1, validate_finite=False
-                    )
+                    if self.use_speculative_encode:
+                        k_idx, k_val, _ = self.codec.speculative_encode(
+                            k_h_code,
+                            layer_idx=layer_idx,
+                            s=s_budget,
+                            lambda1=self.lambda1,
+                            residual_threshold=self.speculative_residual_threshold,
+                            validate_finite=False,
+                        )
+                        v_idx, v_val, _ = self.codec.speculative_encode(
+                            v_h,
+                            layer_idx=layer_idx,
+                            s=s_budget,
+                            lambda1=self.lambda1,
+                            residual_threshold=self.speculative_residual_threshold,
+                            validate_finite=False,
+                        )
+                    else:
+                        k_idx, k_val = self.codec.encode(
+                            k_h_code, layer_idx=layer_idx, s=s_budget, lambda1=self.lambda1, validate_finite=False
+                        )
+                        v_idx, v_val = self.codec.encode(
+                            v_h, layer_idx=layer_idx, s=s_budget, lambda1=self.lambda1, validate_finite=False
+                        )
                 if st.lex_k_idx is None:
                     st.lex_k_idx = k_idx
                     st.lex_k_val = k_val

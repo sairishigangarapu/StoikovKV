@@ -1,0 +1,37 @@
+flowchart TD
+    IN["Prompt / Token Batch (B, q_len)"] --> MODE{"Speculative Mode?\n(active_atoms < s_budget)"}
+
+    MODE -->|"Draft Mode (m=4 atoms)\nInkling: Layers 0..5 only"| DRAFT["Pre-Loop Contiguous Stem\n(6 passes, zero KV mismatch)"]
+    MODE -->|"Target / Verify Mode (s=16)\nAll 48L / 28L layers"| VERIFY["Full Parallel Forward\n(q_len = gamma + 1)"]
+
+    DRAFT --> UPDATE["StoikovKVCache.update(K, V, layer_idx)"]
+    VERIFY --> UPDATE
+
+    UPDATE --> SLAB{"q_len <= 16 AND\ncur_w + q_len <= cap?"}
+    SLAB -->|"YES (Fast In-Place Slab)"| COPY["In-Place Copy into _local_buf_k/v\nZero torch.cat | Deferred Probe"]
+    SLAB -->|"NO (Overflow / Prefill)"| FLUSH["Batch-Deferred 64-tok Probe\n(triton_fused_write_probe)"]
+
+    FLUSH --> CTRL["OnlineRegimeChangeController\n(Avellaneda-Stoikov + Hawkes + GLFT + VPIN)"]
+    CTRL --> ROUTE["_route_overflow_to_tiers()"]
+
+    ROUTE --> T0["Tier 0: ROLE_RETRIEVAL_FP16\n100% Lossless FP16 / HiKVP CPU Offload"]
+    ROUTE --> T1["Tier 1: ROLE_PEAKED_H2O\nTop-K Heavy-Hitter Eviction (keep_ratio_t)"]
+    ROUTE --> T2["Tier 2: ROLE_DIFFUSE_LEXICO\nElasticLexico 3s+2B INT8 Atoms"]
+
+    COPY --> MAT["_materialize_layer_kv()"]
+    T0 --> MAT
+    T1 --> MAT
+    T2 --> MAT
+
+    MAT -->|"Pure H2O / Retrieval"| UNIFIED["O(1) Shared-Storage Slice\n(_unified_k/v, zero copies)"]
+    MAT -->|"Mixed / Lexico"| TRITON["Single-Launch 3D Triton Kernel\n(triton_fused_kv_lexico_materialize)"]
+
+    UNIFIED --> SDPA["PyTorch SDPA / FlashAttention\n(enable_gqa=True, output_attentions=False)"]
+    TRITON --> SDPA
+
+    SDPA --> SYNC["1 Vector Sync / Cycle\n(Greedy Argmax Parity Check)"]
+    SYNC -->|"All Accepted"| BONUS["Emit gamma+1 Tokens\nKeep dyn_gamma = gamma_spec"]
+    SYNC -->|"Mismatch at j"| CROP["O(1) In-Slab crop(base + j + 1)\nContract dyn_gamma -> max(2, j+2)"]
+
+    BONUS --> TELEM["Lazy Telemetry (_telemetry_dirty=True)\n0.00 ms Hot-Path Monitoring"]
+    CROP --> TELEM

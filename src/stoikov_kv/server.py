@@ -105,6 +105,8 @@ class StoikovInferenceEngine:
         draft_atoms: int = 4,
         gamma_spec: int = 6,
         default_speculative: bool = True,
+        use_speculative_encode: bool = False,
+        speculative_residual_threshold: float = 0.45,
         api_key: Optional[str] = None,
         max_new_tokens_limit: int = MAX_ALLOWED_NEW_TOKENS,
         max_prompt_chars: int = MAX_PROMPT_CHARS,
@@ -122,6 +124,10 @@ class StoikovInferenceEngine:
         self.draft_atoms = require_bounded_int(int(draft_atoms), "draft_atoms", 1, self.s_budget)
         self.gamma_spec = require_bounded_int(int(gamma_spec), "gamma_spec", 1, 64)
         self.default_speculative = bool(default_speculative)
+        self.use_speculative_encode = bool(use_speculative_encode)
+        self.speculative_residual_threshold = require_finite_float(
+            speculative_residual_threshold, "speculative_residual_threshold", 0.0, 2.0
+        )
         env_key = os.environ.get("STOIKOV_API_KEY", "").strip() or None
         self.api_key: Optional[str] = api_key if api_key is not None else env_key
         self.max_new_tokens_limit = require_bounded_int(
@@ -187,6 +193,7 @@ class StoikovInferenceEngine:
         top_k: int = 32,
         speculative: Optional[bool] = None,
         policy_mode: Optional[str] = None,
+        use_speculative_encode: Optional[bool] = None,
     ) -> Dict[str, Any]:
         if not isinstance(prompt, str):
             raise ValueError("prompt must be a string.")
@@ -203,6 +210,9 @@ class StoikovInferenceEngine:
         if speculative is not None and not isinstance(speculative, bool):
             raise ValueError("speculative must be a boolean when provided.")
         use_spec = self.default_speculative if speculative is None else speculative
+        use_spec_enc = (
+            self.use_speculative_encode if use_speculative_encode is None else bool(use_speculative_encode)
+        )
 
         mode = self.default_policy_mode if policy_mode is None else str(policy_mode)
         if mode not in _ALLOWED_POLICIES:
@@ -216,6 +226,8 @@ class StoikovInferenceEngine:
                 keep_ratio=self.keep_ratio,
                 s_budget=self.s_budget,
                 policy_mode=mode,
+                use_speculative_encode=use_spec_enc,
+                speculative_residual_threshold=self.speculative_residual_threshold,
             )
 
             device = next(self.model.parameters()).device

@@ -94,6 +94,7 @@ class GenerateRequest(BaseModel):
     top_p: float = Field(default=0.9, gt=0.0, le=1.0)
     policy_mode: Literal["hybrid", "full_fp16", "standalone_h2o", "standalone_lexico"] = "hybrid"
     use_matryoshka: bool = True
+    use_speculative_encode: bool = False
     draft_atoms: int = Field(default=4, ge=1, le=64)
     verify_atoms: int = Field(default=16, ge=1, le=64)
     gamma_spec: int = Field(default=6, ge=1, le=32)

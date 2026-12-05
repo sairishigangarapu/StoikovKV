@@ -1,0 +1,70 @@
+services:
+  inference:
+    build:
+      context: ..
+      dockerfile: deployment/docker/Dockerfile.inference
+    env_file:
+      - ../.env
+    environment:
+      INFERENCE_HOST: 0.0.0.0
+      PYTHONPATH: /app/shared:/app/stoikov-inference:/app/src
+    ports:
+      - "8010:8010"
+    volumes:
+      - /mnt/storage/AI:/models:ro
+      - ../artifacts:/app/artifacts:ro
+      - ../logs:/app/logs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8010/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  trading:
+    build:
+      context: ..
+      dockerfile: deployment/docker/Dockerfile.trading
+    env_file:
+      - ../.env
+    environment:
+      TRADING_HOST: 0.0.0.0
+      INFERENCE_HOST: inference
+      PYTHONPATH: /app/shared:/app/stoikov-trading
+    ports:
+      - "8020:8020"
+    volumes:
+      - ../data:/app/data
+      - ../logs:/app/logs
+    depends_on:
+      inference:
+        condition: service_started
+    restart: unless-stopped
+
+  autopilot:
+    build:
+      context: ..
+      dockerfile: deployment/docker/Dockerfile.trading
+    command: ["python", "-m", "stoikov_trading.cli", "autopilot", "--wallet", "default", "--interval", "60"]
+    env_file:
+      - ../.env
+    environment:
+      INFERENCE_HOST: inference
+      PYTHONPATH: /app/shared:/app/stoikov-trading
+    volumes:
+      - ../data:/app/data
+      - ../logs:/app/logs
+    depends_on:
+      inference:
+        condition: service_started
+      trading:
+        condition: service_started
+    restart: unless-stopped

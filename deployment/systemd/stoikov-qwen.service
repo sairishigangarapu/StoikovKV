@@ -1,0 +1,18 @@
+[Unit]
+Description=Stoikov Qwen2.5-7B-Instruct Inference Service (VRAM-coordinated 24/7)
+After=network.target stoikov-inference.service
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/storage/Projects/HashCode
+Environment=PYTHONPATH=/mnt/storage/Projects/HashCode/shared:/mnt/storage/Projects/HashCode/stoikov-trading:/mnt/storage/Projects/HashCode/stoikov-inference:/mnt/storage/Projects/HashCode/src
+Environment=INFERENCE_ROLE=qwen
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+ExecStart=/mnt/storage/Projects/HashCode/.venv/bin/python -m stoikov_inference_service.service
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
