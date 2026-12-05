@@ -54,21 +54,23 @@ if _TRITON_AVAILABLE:
         stride_slab_t,
         MAX_CAP: tl.constexpr,
         HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
         """Write K and V for (b, h_kv) directly into slab[b, h_kv, write_pos[b], :]."""
         b = tl.program_id(0)
         h = tl.program_id(1)
         pos = tl.load(write_pos_ptr + b)
         pos = tl.minimum(pos, MAX_CAP - 1)
-        offs_d = tl.arange(0, HEAD_DIM)
+        offs_d = tl.arange(0, BLOCK_D)
+        d_mask = offs_d < HEAD_DIM
 
         src_off = b * stride_kn_b + h * stride_kn_h + offs_d
         dst_off = b * stride_slab_b + h * stride_slab_h + pos * stride_slab_t + offs_d
 
-        k_val = tl.load(k_new_ptr + src_off)
-        v_val = tl.load(v_new_ptr + src_off)
-        tl.store(k_slab_ptr + dst_off, k_val)
-        tl.store(v_slab_ptr + dst_off, v_val)
+        k_val = tl.load(k_new_ptr + src_off, mask=d_mask, other=0.0)
+        v_val = tl.load(v_new_ptr + src_off, mask=d_mask, other=0.0)
+        tl.store(k_slab_ptr + dst_off, k_val, mask=d_mask)
+        tl.store(v_slab_ptr + dst_off, v_val, mask=d_mask)
 
     @triton.jit
     def _triton_ragged_gqa_flash_decode_kernel(
@@ -85,53 +87,67 @@ if _TRITON_AVAILABLE:
         stride_ob,
         stride_oh,
         sm_scale,
+        softcap,
+        window_size,
         G_SIZE: tl.constexpr,
         BLOCK_G: tl.constexpr,
         BLOCK_T: tl.constexpr,
         HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        HAS_WINDOW: tl.constexpr,
     ):
         """Ragged-length GQA FlashDecoding in SRAM with zero boolean mask & zero HBM scores.
 
-        Grid: ``(B, H_kv)``. Each CTA loads all ``G_SIZE`` query heads sharing KV head ``h_kv``
-        once into registers and streams ``K, V`` tiles of length ``BLOCK_T`` up to ``kv_lens[b]``.
+        Supports arbitrary (including non-power-of-2) ``HEAD_DIM`` via ``BLOCK_D`` masking,
+        optional Gemma-2/3 ``logit_softcap`` (``HAS_SOFTCAP``), and optional Mistral/Gemma
+        sliding-window attention (``HAS_WINDOW``).
         """
         b = tl.program_id(0)
         h_kv = tl.program_id(1)
         seq_len = tl.load(kv_lens_ptr + b)
 
         offs_g = tl.arange(0, BLOCK_G)
-        offs_d = tl.arange(0, HEAD_DIM)
+        offs_d = tl.arange(0, BLOCK_D)
         g_mask = offs_g < G_SIZE
+        d_mask = offs_d < HEAD_DIM
+        gd_mask = g_mask[:, None] & d_mask[None, :]
 
         h_q_base = h_kv * G_SIZE
         q_ptrs = q_ptr + b * stride_qb + (h_q_base + offs_g[:, None]) * stride_qh + offs_d[None, :]
-        q = tl.load(q_ptrs, mask=g_mask[:, None], other=0.0).to(tl.float32)  # [BLOCK_G, D]
+        q = tl.load(q_ptrs, mask=gd_mask, other=0.0).to(tl.float32)  # [BLOCK_G, BLOCK_D]
 
         m_i = tl.full([BLOCK_G], -1.0e9, dtype=tl.float32)
         l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
-        acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_G, BLOCK_D], dtype=tl.float32)
 
         k_base = k_slab_ptr + b * stride_slab_b + h_kv * stride_slab_h
         v_base = v_slab_ptr + b * stride_slab_b + h_kv * stride_slab_h
 
-        t_start = 0
+        win_start = tl.maximum(0, seq_len - window_size) if HAS_WINDOW else 0
+        t_start = win_start
         while t_start < seq_len:
             offs_t = t_start + tl.arange(0, BLOCK_T)
             t_mask = offs_t < seq_len
+            td_mask = t_mask[:, None] & d_mask[None, :]
 
             k_tile = tl.load(
                 k_base + offs_t[:, None] * stride_slab_t + offs_d[None, :],
-                mask=t_mask[:, None],
+                mask=td_mask,
                 other=0.0,
-            ).to(tl.float32)  # [BLOCK_T, D]
+            ).to(tl.float32)  # [BLOCK_T, BLOCK_D]
             v_tile = tl.load(
                 v_base + offs_t[:, None] * stride_slab_t + offs_d[None, :],
-                mask=t_mask[:, None],
+                mask=td_mask,
                 other=0.0,
-            ).to(tl.float32)  # [BLOCK_T, D]
+            ).to(tl.float32)  # [BLOCK_T, BLOCK_D]
 
             # [BLOCK_G, BLOCK_T] dot product in registers
             qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False) * sm_scale
+            if HAS_SOFTCAP:
+                x_cap = tl.minimum(tl.maximum(qk / softcap, -20.0), 20.0)
+                e2x = tl.exp(2.0 * x_cap)
+                qk = softcap * ((e2x - 1.0) / (e2x + 1.0))
             qk = tl.where(t_mask[None, :], qk, -1.0e9)
 
             m_ij = tl.max(qk, axis=1)
@@ -147,7 +163,7 @@ if _TRITON_AVAILABLE:
 
         out = acc / tl.maximum(l_i[:, None], 1e-6)
         out_ptrs = out_ptr + b * stride_ob + (h_q_base + offs_g[:, None]) * stride_oh + offs_d[None, :]
-        tl.store(out_ptrs, out.to(tl.float16), mask=g_mask[:, None])
+        tl.store(out_ptrs, out.to(tl.float16), mask=gd_mask)
 
 
 def triton_slab_kv_write_and_gqa_decode(
@@ -158,6 +174,9 @@ def triton_slab_kv_write_and_gqa_decode(
     v_slab_layer: torch.Tensor,
     write_pos: torch.Tensor,
     kv_lens: torch.Tensor,
+    sm_scale: Optional[float] = None,
+    logit_softcap: float = 0.0,
+    window_size: int = 0,
 ) -> torch.Tensor:
     """Fused Triton KV slab write + ragged GQA FlashDecoding.
 
@@ -167,6 +186,9 @@ def triton_slab_kv_write_and_gqa_decode(
         k_slab_layer, v_slab_layer: ``[max_slots, H_kv, cap, D]`` fp16
         write_pos: ``[B]`` int64/int32
         kv_lens: ``[B]`` int64/int32 (= write_pos + 1)
+        sm_scale: Optional attention scale (defaults to ``1 / sqrt(D)``).
+        logit_softcap: Optional Gemma-2/3 logit soft-capping threshold (``0.0`` disables).
+        window_size: Optional sliding-window attention span (``0`` disables).
     Returns:
         ``out``: ``[B, H_q, D]`` fp16
     """
@@ -174,9 +196,13 @@ def triton_slab_kv_write_and_gqa_decode(
     H_kv = k_new.shape[1]
     G = H_q // H_kv
     cap = k_slab_layer.shape[2]
+    scale_f = (1.0 / math.sqrt(float(D))) if sm_scale is None else float(sm_scale)
+    has_softcap = float(logit_softcap) > 0.0
+    has_window = int(window_size) > 0
     out = torch.empty_like(q)
 
     if _TRITON_AVAILABLE and q.is_cuda:
+        block_d = max(16, 1 << (D - 1).bit_length())
         _triton_slab_kv_write_kernel[(B, H_kv)](
             k_new,
             v_new,
@@ -190,6 +216,7 @@ def triton_slab_kv_write_and_gqa_decode(
             k_slab_layer.stride(2),
             MAX_CAP=cap,
             HEAD_DIM=D,
+            BLOCK_D=block_d,
             num_warps=4,
         )
         block_g = max(16, 1 << (G - 1).bit_length())  # Triton tl.dot requires M >= 16
@@ -206,11 +233,16 @@ def triton_slab_kv_write_and_gqa_decode(
             k_slab_layer.stride(2),
             out.stride(0),
             out.stride(1),
-            1.0 / math.sqrt(float(D)),
+            scale_f,
+            float(logit_softcap),
+            int(window_size),
             G_SIZE=G,
             BLOCK_G=block_g,
             BLOCK_T=64,
             HEAD_DIM=D,
+            BLOCK_D=block_d,
+            HAS_SOFTCAP=has_softcap,
+            HAS_WINDOW=has_window,
             num_warps=4,
         )
         return out
@@ -222,9 +254,21 @@ def triton_slab_kv_write_and_gqa_decode(
     max_len = int(kv_lens.max().item())
     k_ctx = k_slab_layer[:B, :, :max_len, :]
     v_ctx = v_slab_layer[:B, :, :max_len, :]
-    mask = (torch.arange(max_len, device=q.device).unsqueeze(0) < kv_lens.unsqueeze(1)).view(B, 1, 1, max_len)
+    pos_idx = torch.arange(max_len, device=q.device).unsqueeze(0)
+    valid = pos_idx < kv_lens.unsqueeze(1)
+    if has_window:
+        valid = valid & (pos_idx >= (kv_lens.unsqueeze(1) - int(window_size)).clamp(min=0))
+    if has_softcap:
+        k_rep = k_ctx.repeat_interleave(G, dim=1) if G > 1 else k_ctx
+        v_rep = v_ctx.repeat_interleave(G, dim=1) if G > 1 else v_ctx
+        scores = torch.matmul(q.unsqueeze(2).float(), k_rep.transpose(-1, -2).float()) * scale_f
+        scores = float(logit_softcap) * torch.tanh(scores / float(logit_softcap))
+        scores = scores.masked_fill(~valid.view(B, 1, 1, max_len), -1.0e9)
+        probs = F.softmax(scores, dim=-1).to(q.dtype)
+        return torch.matmul(probs, v_rep).squeeze(2)
+    mask = valid.view(B, 1, 1, max_len)
     res = F.scaled_dot_product_attention(
-        q.unsqueeze(2), k_ctx, v_ctx, attn_mask=mask, is_causal=False, enable_gqa=(G > 1)
+        q.unsqueeze(2), k_ctx, v_ctx, attn_mask=mask, is_causal=False, scale=scale_f, enable_gqa=(G > 1)
     )
     return res.squeeze(2)
 

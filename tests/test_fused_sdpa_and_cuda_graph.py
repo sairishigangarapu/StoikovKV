@@ -205,3 +205,104 @@ def test_inkling_qkvg_fusion_and_rmsnorm_parity() -> None:
         assert torch.allclose(y_hooked, y_unfused, atol=5e-3, rtol=5e-3)
     finally:
         handle.remove()
+
+
+def test_triton_fused_lexico_sdpa_mla_softcap_and_window_parity():
+    """Verifies universal extensions on triton_fused_lexico_sdpa:
+    1. Asymmetric MLA (d_k = 128 + 64 = 192, d_v = 128) with shared 1-head k_pe + local window
+    2. Gemma-2/3 logit soft-capping (softcap = 50.0)
+    3. Mistral/Gemma sliding-window attention (window_size = 160) with Split-K enabled
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Triton kernel parity test")
+    device = torch.device("cuda")
+    torch.manual_seed(2026)
+
+    B, H_q, H_kv, T_hist, T_loc, D, D_pe, S, N_atoms = 1, 16, 4, 384, 32, 128, 64, 8, 256
+    q = torch.randn(B, H_q, 1, D, device=device, dtype=torch.float16) * 0.2
+    q_pe = torch.randn(B, H_q, 1, D_pe, device=device, dtype=torch.float16) * 0.2
+    k_pe = torch.randn(B, 1, T_hist, D_pe, device=device, dtype=torch.float16) * 0.2
+    loc_k_pe = torch.randn(B, 1, T_loc, D_pe, device=device, dtype=torch.float16) * 0.2
+
+    k_idx = torch.randint(0, N_atoms, (B, H_kv, T_hist, S), device=device, dtype=torch.int16)
+    k_val = torch.randint(-127, 127, (B, H_kv, T_hist, S), device=device, dtype=torch.int8)
+    k_sc = torch.rand(B, H_kv, T_hist, device=device, dtype=torch.float16) * 0.04
+    v_idx = torch.randint(0, N_atoms, (B, H_kv, T_hist, S), device=device, dtype=torch.int16)
+    v_val = torch.randint(-127, 127, (B, H_kv, T_hist, S), device=device, dtype=torch.int8)
+    v_sc = torch.rand(B, H_kv, T_hist, device=device, dtype=torch.float16) * 0.04
+    loc_k = torch.randn(B, H_kv, T_loc, D, device=device, dtype=torch.float16) * 0.2
+    loc_v = torch.randn(B, H_kv, T_loc, D, device=device, dtype=torch.float16) * 0.2
+    d_t = F.normalize(torch.randn(N_atoms, D, device=device, dtype=torch.float32), dim=-1).to(torch.float16)
+
+    # Exact FP32 PyTorch reference
+    k_mat, v_mat = triton_fused_kv_lexico_materialize(
+        k_idx, k_val, k_sc, v_idx, v_val, v_sc, d_t, local_k=loc_k, local_v=loc_v, out_dtype=torch.float16
+    )
+    k_pe_full = torch.cat([k_pe.expand(B, H_kv, T_hist, D_pe), loc_k_pe.expand(B, H_kv, T_loc, D_pe)], dim=-2)
+    q_full = torch.cat([q, q_pe], dim=-1)
+    k_full = torch.cat([k_mat, k_pe_full], dim=-1)
+    g = H_q // H_kv
+    k_rep = k_full.repeat_interleave(g, dim=1)
+    v_rep = v_mat.repeat_interleave(g, dim=1)
+    scale = 1.0 / ((D + D_pe) ** 0.5)
+
+    for softcap, win in [(0.0, 0), (50.0, 0), (0.0, 160), (30.0, 160)]:
+        out_tri = triton_fused_lexico_sdpa(
+            q, k_idx, k_val, k_sc, v_idx, v_val, v_sc, d_t,
+            local_k=loc_k, local_v=loc_v, sm_scale=scale, num_splits=4,
+            q_pe=q_pe, k_pe=k_pe, local_k_pe=loc_k_pe,
+            logit_softcap=softcap, window_size=win,
+        )
+        k_r, v_r = (k_rep[:, :, -win:, :], v_rep[:, :, -win:, :]) if win > 0 else (k_rep, v_rep)
+        scores = torch.matmul(q_full.float(), k_r.transpose(-1, -2).float()) * scale
+        if softcap > 0.0:
+            scores = softcap * torch.tanh(scores / softcap)
+        out_ref = torch.matmul(F.softmax(scores, dim=-1).to(torch.float16), v_r)
+        max_err = (out_tri - out_ref).abs().max().item()
+        assert max_err < 3e-3, f"MLA/softcap={softcap}/win={win} parity failed: max_err={max_err}"
+
+
+def test_triton_ragged_gqa_non_pow2_softcap_and_window_parity():
+    """Verifies qwen_engine ragged GQA FlashDecode with non-pow2 HEAD_DIM=96, softcap, and SWA."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Triton ragged GQA parity test")
+    from stoikov_kv.qwen_engine import triton_slab_kv_write_and_gqa_decode
+
+    device = torch.device("cuda")
+    torch.manual_seed(2027)
+    B, H_q, H_kv, D, cap = 3, 12, 2, 96, 256
+    q = torch.randn(B, H_q, D, device=device, dtype=torch.float16) * 0.2
+    k_new = torch.randn(B, H_kv, D, device=device, dtype=torch.float16) * 0.2
+    v_new = torch.randn(B, H_kv, D, device=device, dtype=torch.float16) * 0.2
+    write_pos = torch.tensor([40, 110, 199], device=device, dtype=torch.int64)
+    kv_lens = write_pos + 1
+
+    for softcap, win in [(0.0, 0), (50.0, 0), (0.0, 64), (30.0, 64)]:
+        k_slab = torch.randn(B, H_kv, cap, D, device=device, dtype=torch.float16) * 0.2
+        v_slab = torch.randn(B, H_kv, cap, D, device=device, dtype=torch.float16) * 0.2
+        k_ref_slab = k_slab.clone()
+        v_ref_slab = v_slab.clone()
+
+        out_tri = triton_slab_kv_write_and_gqa_decode(
+            q, k_new, v_new, k_slab, v_slab, write_pos, kv_lens,
+            logit_softcap=softcap, window_size=win,
+        )
+        # Exact FP32 reference per ragged batch slot
+        ar_b = torch.arange(B, device=device)
+        k_ref_slab[ar_b, :, write_pos, :] = k_new
+        v_ref_slab[ar_b, :, write_pos, :] = v_new
+        g = H_q // H_kv
+        scale = 1.0 / (D ** 0.5)
+        refs = []
+        for b in range(B):
+            L = int(kv_lens[b].item())
+            s0 = max(0, L - win) if win > 0 else 0
+            kb = k_ref_slab[b : b + 1, :, s0:L, :].repeat_interleave(g, dim=1)
+            vb = v_ref_slab[b : b + 1, :, s0:L, :].repeat_interleave(g, dim=1)
+            sc = torch.matmul(q[b : b + 1].unsqueeze(2).float(), kb.transpose(-1, -2).float()) * scale
+            if softcap > 0.0:
+                sc = softcap * torch.tanh(sc / softcap)
+            refs.append(torch.matmul(F.softmax(sc, dim=-1).to(torch.float16), vb).squeeze(2))
+        out_ref = torch.cat(refs, dim=0)
+        max_err = (out_tri - out_ref).abs().max().item()
+        assert max_err < 3e-3, f"Ragged D=96 softcap={softcap}/win={win} parity failed: max_err={max_err}"

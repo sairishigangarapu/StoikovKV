@@ -479,8 +479,10 @@ if HAS_TRITON:
     def _fused_lexico_sdpa_kernel(
         q_ptr, k_idx_ptr, k_val_ptr, k_sc_ptr, v_idx_ptr, v_val_ptr, v_sc_ptr,
         dict_ptr, loc_k_ptr, loc_v_ptr, cos_ptr, sin_ptr,
+        q_pe_ptr, k_pe_ptr, loc_k_pe_ptr,
         out_ptr, part_m_ptr, part_l_ptr,
-        h_q, h_kv, gqa_group, t_hist, t_local, split_size, num_splits, m_atoms, n_atoms, half_dim, sm_scale,
+        h_q, h_kv, gqa_group, t_hist, t_local, split_size, num_splits, m_atoms, n_atoms, half_dim, pe_dim, sm_scale,
+        softcap, window_size,
         stride_qb, stride_qh, stride_qd,
         stride_kib, stride_kih, stride_kit, stride_kis,
         stride_kvb, stride_kvh, stride_kvt, stride_kvs,
@@ -492,22 +494,23 @@ if HAS_TRITON:
         stride_lkb, stride_lkh, stride_lkt, stride_lkd,
         stride_lvb, stride_lvh, stride_lvt, stride_lvd,
         stride_ct, stride_cd,
+        stride_qpeb, stride_qpeh, stride_qped,
+        stride_kpeb, stride_kpeh, stride_kpet, stride_kped,
+        stride_lkpeb, stride_lkpeh, stride_lkpet, stride_lkped,
         stride_ob, stride_oh, stride_os, stride_od,
         stride_mb, stride_mh, stride_ms,
         BLOCK_N: tl.constexpr, BLOCK_HALF: tl.constexpr, GQA_PAD: tl.constexpr,
+        BLOCK_PE: tl.constexpr,
         HAS_K_SCALE: tl.constexpr, HAS_V_SCALE: tl.constexpr,
         APPLY_ROPE: tl.constexpr, HAS_LOCAL: tl.constexpr, CONTIG_DICT: tl.constexpr,
         SPLIT_K: tl.constexpr,
+        HAS_MLA_PE: tl.constexpr, HAS_SOFTCAP: tl.constexpr, HAS_WINDOW: tl.constexpr,
         EVICT_SHARED: tl.constexpr, EVICT_STREAM: tl.constexpr,
     ):
         """
         Split-K + GQA-Group-Shared Zero-HBM-Materialization FlashDecoding over sparse Lexico-compressed KV
-        + optional local FP16 window.
-        Grid: `(B * H_kv, num_splits)`. Loads all `gqa_group` queries per KV head once into SRAM,
-        reconstructs each compressed K/V tile ONCE per KV head (eliminating `gqa_group`x redundant gathers),
-        and computes online softmax via tiled `tl.dot`.
-        When `SPLIT_K=False` (`num_splits == 1`), normalizes and writes directly to `out_ptr`.
-        When `SPLIT_K=True` (`num_splits > 1`), writes unnormalized `(acc, m_i, l_i)` for Stage-2 reduction.
+        + optional local FP16 window, with optional asymmetric MLA RoPE tail (`HAS_MLA_PE`),
+        Gemma-2/3 logit soft-capping (`HAS_SOFTCAP`), and sliding-window masking (`HAS_WINDOW`).
         """
         pid_bhkv = tl.program_id(0)
         pid_split = tl.program_id(1)
@@ -528,6 +531,17 @@ if HAS_TRITON:
         q_lo = tl.load(q_base + offs_h[None, :] * stride_qd, mask=mask_gh, other=0.0).to(tl.float16)
         q_hi = tl.load(q_base + (offs_h[None, :] + half_dim) * stride_qd, mask=mask_gh, other=0.0).to(tl.float16)
 
+        if HAS_MLA_PE:
+            offs_pe = tl.arange(0, BLOCK_PE)
+            mask_pe = offs_pe < pe_dim
+            mask_gpe = mask_g[:, None] & mask_pe[None, :]
+            q_pe = tl.load(
+                q_pe_ptr + b_idx * stride_qpeb + hq_indices[:, None] * stride_qpeh + offs_pe[None, :] * stride_qped,
+                mask=mask_gpe,
+                other=0.0,
+            ).to(tl.float16)
+            k_pe_head = k_pe_ptr + b_idx * stride_kpeb + hkv_idx * stride_kpeh
+
         m_i = tl.full([GQA_PAD], -1.0e30, dtype=tl.float32)
         l_i = tl.zeros([GQA_PAD], dtype=tl.float32)
         acc_lo = tl.zeros([GQA_PAD, BLOCK_HALF], dtype=tl.float32)
@@ -538,8 +552,9 @@ if HAS_TRITON:
         offs_n_rel = tl.arange(0, BLOCK_N)
 
         t_total = t_hist + (t_local if HAS_LOCAL else 0)
-        split_start = pid_split * split_size
-        split_end = tl.minimum(split_start + split_size, t_total)
+        win_start = tl.maximum(0, t_total - window_size) if HAS_WINDOW else 0
+        split_start = tl.maximum(pid_split * split_size, win_start)
+        split_end = tl.minimum(pid_split * split_size + split_size, t_total)
 
         # Pass 1: Compressed Lexico history in [hist_start, hist_end)
         hist_start = tl.minimum(split_start, t_hist)
@@ -583,10 +598,23 @@ if HAS_TRITON:
                 k_lo, k_hi = k_lo_r, k_hi_r
 
             # [GQA_PAD, BLOCK_HALF] @ [BLOCK_HALF, BLOCK_N] -> [GQA_PAD, BLOCK_N] on FP16 Tensor Cores (FP32 accum)
-            qk = (
+            qk_raw = (
                 tl.dot(q_lo, tl.trans(k_lo.to(tl.float16)), out_dtype=tl.float32)
                 + tl.dot(q_hi, tl.trans(k_hi.to(tl.float16)), out_dtype=tl.float32)
-            ) * sm_scale
+            )
+            if HAS_MLA_PE:
+                k_pe_tile = tl.load(
+                    k_pe_head + offs_t[:, None] * stride_kpet + offs_pe[None, :] * stride_kped,
+                    mask=mask_t[:, None] & mask_pe[None, :],
+                    other=0.0,
+                    eviction_policy=EVICT_STREAM,
+                ).to(tl.float16)
+                qk_raw = qk_raw + tl.dot(q_pe, tl.trans(k_pe_tile), out_dtype=tl.float32)
+            qk = qk_raw * sm_scale
+            if HAS_SOFTCAP:
+                x_cap = tl.minimum(tl.maximum(qk / softcap, -20.0), 20.0)
+                e2x = tl.exp(2.0 * x_cap)
+                qk = softcap * ((e2x - 1.0) / (e2x + 1.0))
             qk = tl.where(mask_t[None, :], qk, -1.0e30)
 
             m_blk = tl.max(qk, axis=1)
@@ -623,6 +651,8 @@ if HAS_TRITON:
             loc_end = tl.maximum(split_end - t_hist, 0)
             lk_head = loc_k_ptr + b_idx * stride_lkb + hkv_idx * stride_lkh
             lv_head = loc_v_ptr + b_idx * stride_lvb + hkv_idx * stride_lvh
+            if HAS_MLA_PE:
+                lk_pe_head = loc_k_pe_ptr + b_idx * stride_lkpeb + hkv_idx * stride_lkpeh
             for start_l in range(loc_start, loc_end, BLOCK_N):
                 offs_l = start_l + offs_n_rel
                 mask_l = offs_l < loc_end
@@ -631,10 +661,23 @@ if HAS_TRITON:
                 lk_lo = tl.load(lk_base + offs_h[None, :] * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
                 lk_hi = tl.load(lk_base + (offs_h[None, :] + half_dim) * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
 
-                qk = (
+                qk_raw = (
                     tl.dot(q_lo, tl.trans(lk_lo), out_dtype=tl.float32)
                     + tl.dot(q_hi, tl.trans(lk_hi), out_dtype=tl.float32)
-                ) * sm_scale
+                )
+                if HAS_MLA_PE:
+                    lk_pe_tile = tl.load(
+                        lk_pe_head + offs_l[:, None] * stride_lkpet + offs_pe[None, :] * stride_lkped,
+                        mask=mask_l[:, None] & mask_pe[None, :],
+                        other=0.0,
+                        eviction_policy=EVICT_STREAM,
+                    ).to(tl.float16)
+                    qk_raw = qk_raw + tl.dot(q_pe, tl.trans(lk_pe_tile), out_dtype=tl.float32)
+                qk = qk_raw * sm_scale
+                if HAS_SOFTCAP:
+                    x_cap = tl.minimum(tl.maximum(qk / softcap, -20.0), 20.0)
+                    e2x = tl.exp(2.0 * x_cap)
+                    qk = softcap * ((e2x - 1.0) / (e2x + 1.0))
                 qk = tl.where(mask_l[None, :], qk, -1.0e30)
                 m_blk = tl.max(qk, axis=1)
                 m_new = tl.maximum(m_i, m_blk)
@@ -926,12 +969,23 @@ def triton_fused_lexico_sdpa(
     rope_sin: Optional[torch.Tensor] = None,
     sm_scale: Optional[float] = None,
     num_splits: Optional[int] = None,
+    q_pe: Optional[torch.Tensor] = None,
+    k_pe: Optional[torch.Tensor] = None,
+    local_k_pe: Optional[torch.Tensor] = None,
+    logit_softcap: float = 0.0,
+    window_size: int = 0,
 ) -> torch.Tensor:
     """
     Split-K + GQA-Group-Shared Zero-HBM-Materialization FlashDecoding over sparse Lexico-compressed KV
     + optional local FP16 window.
     Computes `SDPA(q, K_reconstructed, V_reconstructed)` for single-token decode `q: [B, H_q, 1, D]`
     with GQA sharing (`H_q % H_kv == 0`) directly in SRAM registers without allocating `[B, H_kv, T, D]`.
+
+    Universal architecture extensions (zero overhead when unused via `tl.constexpr`):
+    - `q_pe` (`[B, H_q, 1, D_pe]`), `k_pe` (`[B, 1 or H_kv, T_hist, D_pe]`), optional `local_k_pe`:
+      fuses DeepSeek-V2/V3 & EKA-1 asymmetric MLA (`d_k = D + D_pe`, `d_v = D`) in one pass.
+    - `logit_softcap > 0`: Gemma-2/3 `softcap * tanh(score / softcap)`.
+    - `window_size > 0`: Mistral/Gemma sliding-window attention (skips out-of-window HBM tiles).
     """
     if q.ndim != 4 or int(q.shape[2]) != 1:
         raise ValueError(f"triton_fused_lexico_sdpa expects decode q [B, H_q, 1, D], got {tuple(q.shape)}.")
@@ -940,7 +994,11 @@ def triton_fused_lexico_sdpa(
     if h_kv <= 0 or h_q % h_kv != 0:
         raise ValueError(f"GQA mismatch: h_q={h_q} must be divisible by h_kv={h_kv}.")
     gqa_group = h_q // h_kv
-    scale_f = float(1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
+    has_mla_pe = q_pe is not None and k_pe is not None
+    pe_dim = int(q_pe.shape[-1]) if has_mla_pe else 0
+    scale_f = float(1.0 / math.sqrt(head_dim + pe_dim)) if sm_scale is None else float(sm_scale)
+    has_softcap = float(logit_softcap) > 0.0
+    has_window = int(window_size) > 0
 
     k_raw, k_sc = _unwrap_values_and_scale(k_val, k_scale)
     v_raw, v_sc = _unwrap_values_and_scale(v_val, v_scale)
@@ -967,10 +1025,31 @@ def triton_fused_lexico_sdpa(
             local_k=local_k, local_v=local_v, active_atoms=m,
             rope_cos=rope_cos, rope_sin=rope_sin, out_dtype=q.dtype,
         )
+        q_eff = q
+        if has_mla_pe:
+            k_pe_hist = k_pe.expand(bsz, h_kv, t_hist, pe_dim) if int(k_pe.shape[1]) == 1 else k_pe
+            if has_local:
+                lk_pe_t = (
+                    local_k_pe.expand(bsz, h_kv, t_local, pe_dim)
+                    if (local_k_pe is not None and int(local_k_pe.shape[1]) == 1)
+                    else (local_k_pe if local_k_pe is not None else torch.zeros((bsz, h_kv, t_local, pe_dim), device=q.device, dtype=q.dtype))
+                )
+                k_pe_full = torch.cat([k_pe_hist, lk_pe_t], dim=-2)
+            else:
+                k_pe_full = k_pe_hist
+            q_eff = torch.cat([q, q_pe.to(q.dtype)], dim=-1)
+            k_full = torch.cat([k_full, k_pe_full.to(q.dtype)], dim=-1)
+        if has_window and t_total > int(window_size):
+            k_full = k_full[:, :, -int(window_size):, :]
+            v_full = v_full[:, :, -int(window_size):, :]
         if gqa_group > 1:
             k_full = k_full.repeat_interleave(gqa_group, dim=1)
             v_full = v_full.repeat_interleave(gqa_group, dim=1)
-        return F.scaled_dot_product_attention(q, k_full, v_full, scale=scale_f)
+        if has_softcap:
+            scores = torch.matmul(q_eff.float(), k_full.transpose(-1, -2).float()) * scale_f
+            scores = float(logit_softcap) * torch.tanh(scores / float(logit_softcap))
+            return torch.matmul(F.softmax(scores, dim=-1).to(q.dtype), v_full)
+        return F.scaled_dot_product_attention(q_eff, k_full, v_full, scale=scale_f)
 
     q_3d = q.squeeze(2)  # [B, H_q, D]
     out_3d = torch.empty_like(q_3d)
@@ -984,6 +1063,24 @@ def triton_fused_lexico_sdpa(
     lk_ptr, lv_ptr = (local_k, local_v) if has_local else (d_layer_t, d_layer_t)
     lk_strides = local_k.stride() if has_local else (0, 0, 0, 0)
     lv_strides = local_v.stride() if has_local else (0, 0, 0, 0)
+
+    if has_mla_pe:
+        q_pe_3d = q_pe.squeeze(2)
+        qpe_strides = q_pe_3d.stride()
+        kpe_strides = (k_pe.stride(0), 0 if int(k_pe.shape[1]) == 1 else k_pe.stride(1), k_pe.stride(2), k_pe.stride(3))
+        if has_local and local_k_pe is not None:
+            lkpe_ptr = local_k_pe
+            lkpe_strides = (local_k_pe.stride(0), 0 if int(local_k_pe.shape[1]) == 1 else local_k_pe.stride(1), local_k_pe.stride(2), local_k_pe.stride(3))
+        else:
+            lkpe_ptr = d_layer_t
+            lkpe_strides = (0, 0, 0, 0)
+        block_pe = max(16, _next_pow2(pe_dim))
+    else:
+        q_pe_3d, k_pe, lkpe_ptr = d_layer_t, d_layer_t, d_layer_t
+        qpe_strides = (0, 0, 0)
+        kpe_strides = (0, 0, 0, 0)
+        lkpe_strides = (0, 0, 0, 0)
+        block_pe = 16
 
     cfg = _cached_live_config(q.device, "fused_kv_materialize", bsz * h_kv * t_total, head_dim, d_layer_t.data_ptr() % 16 == 0)
     block_n = min(32, max(16, cfg["BLOCK_N"]))
@@ -1024,19 +1121,24 @@ def triton_fused_lexico_sdpa(
     _fused_lexico_sdpa_kernel[(bsz * h_kv, eff_splits)](
         q_3d, k_idx, k_raw, k_sc_3d, v_idx, v_raw, v_sc_3d,
         d_layer_t, lk_ptr, lv_ptr, c_ptr, s_ptr,
+        q_pe_3d, k_pe, lkpe_ptr,
         stage1_out, part_m, part_l,
-        h_q, h_kv, gqa_group, t_hist, t_local, split_size, eff_splits, m, n_atoms, half_dim, scale_f,
+        h_q, h_kv, gqa_group, t_hist, t_local, split_size, eff_splits, m, n_atoms, half_dim, pe_dim, scale_f,
+        float(logit_softcap), int(window_size),
         *q_3d.stride(),
         *k_idx.stride(), *k_raw.stride(), *ks_strides,
         *v_idx.stride(), *v_raw.stride(), *vs_strides,
         *d_layer_t.stride(), *lk_strides, *lv_strides,
         stride_ct, stride_cd,
+        *qpe_strides, *kpe_strides, *lkpe_strides,
         *s1_strides,
         *ml_strides,
         BLOCK_N=block_n, BLOCK_HALF=block_half, GQA_PAD=gqa_pad,
+        BLOCK_PE=block_pe,
         HAS_K_SCALE=has_k_sc, HAS_V_SCALE=has_v_sc,
         APPLY_ROPE=apply_rope, HAS_LOCAL=has_local, CONTIG_DICT=contig_dict,
         SPLIT_K=use_split_k,
+        HAS_MLA_PE=has_mla_pe, HAS_SOFTCAP=has_softcap, HAS_WINDOW=has_window,
         EVICT_SHARED=cfg["evict_shared"], EVICT_STREAM=cfg["evict_stream"], **cfg["launch_kwargs"],
     )
 
