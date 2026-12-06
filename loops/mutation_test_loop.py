@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
-PY = str(ROOT / ".venv/bin/python")
+_VENV_PY = ROOT / ".venv/bin/python"
+PY = str(_VENV_PY) if _VENV_PY.exists() else sys.executable
 
 # (file_rel, description, original_snippet, mutated_snippet, pytest_target)
 MUTANTS: List[Tuple[str, str, str, str, str]] = [
@@ -80,13 +81,15 @@ def main() -> int:
         mutated = src.replace(orig, mut, 1)
         try:
             path.write_text(mutated, encoding="utf-8")
-            cmd = f"PYTHONPATH=src {PY} -m pytest {target} -q --tb=no"
+            cmd = f'PYTHONPATH=src:. "{PY}" -m pytest {target} -q --tb=no'
             res = subprocess.run(cmd, shell=True, cwd=str(ROOT), capture_output=True, text=True, timeout=60)
-            if res.returncode != 0:
+            if res.returncode == 1:
                 killed += 1
                 status = "KILLED"
-            else:
+            elif res.returncode == 0:
                 status = "SURVIVED (WEAK TEST!)"
+            else:
+                status = f"ERROR (rc={res.returncode})"
             print(f"[{idx}/{total}] {status:21s} | {desc}")
         finally:
             path.write_text(src, encoding="utf-8")

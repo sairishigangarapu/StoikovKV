@@ -116,7 +116,12 @@ except Exception:
         `get_seq_length`, `crop`, and indexing semantics.
         """
 
-        def __init__(self, num_hidden_layers: Optional[int] = None) -> None:
+        def __init__(
+            self,
+            num_hidden_layers: Optional[int] = None,
+            config: Optional[Any] = None,
+            **kwargs: Any,
+        ) -> None:
             super().__init__()
             self.key_cache: List[torch.Tensor] = []
             self.value_cache: List[torch.Tensor] = []

@@ -58,7 +58,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import spearmanr
-from transformers import PretrainedConfig
+
+try:
+    from transformers import PretrainedConfig
+except ImportError:  # pragma: no cover - optional `transformers` extra
+    class PretrainedConfig:  # type: ignore[no-redef]
+        """Minimal PretrainedConfig fallback when `transformers` is not installed."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+            if hasattr(self, "__post_init__"):
+                self.__post_init__()
 
 ARTIFACT_VERSION: str = "2.0.0"
 

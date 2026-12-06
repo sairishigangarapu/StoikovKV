@@ -19,14 +19,15 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest pytest-cov hypothesis ruff
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[server,dev]"
       - name: Ruff static analysis
-        run: ruff check --select E,F,W,B --ignore E501 src/stoikov_kv/eka_engine.py src/stoikov_kv/event_bus.py tests/test_industry_verification.py tests/test_event_bus.py
+        run: ruff check --select E,F,W,B --ignore E501 src/stoikov_kv/eka_engine.py src/stoikov_kv/event_bus.py src/stoikov_kv/kv_transport.py tests/test_industry_verification.py tests/test_event_bus.py tests/test_grafana_prometheus_otel.py tests/test_distributed_apache_grade.py
       - name: Security audit invariants & tests
         run: bash loops/security_audit_loop.sh
       - name: Unit, Property-Fuzz & Branch Coverage Gate
         run: |
-          PYTHONPATH=src pytest \
+          PYTHONPATH=src:. pytest \
             tests/test_industry_verification.py \
             tests/test_grafana_prometheus_otel.py \
             tests/test_distributed_apache_grade.py \
@@ -35,7 +36,7 @@ jobs:
             tests/test_security_hardening.py \
             --cov=stoikov_kv --cov-branch --cov-report=term-missing -v
       - name: Semantic Mutation Testing
-        run: python loops/mutation_test_loop.py
+        run: PYTHONPATH=src:. python loops/mutation_test_loop.py
 
   gpu-triton-sanitizer-and-roofline:
     name: GPU Triton Parity, Compute-Sanitizer & Roofline Gate
