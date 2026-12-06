@@ -2,50 +2,147 @@
   "title": "StoikovKV Cluster Inference Economics & GPU Telemetry",
   "uid": "stoikov-kv-cluster-v1",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+        "query": "label_values(up{job=\"stoikov-kv-workers\"}, instance)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2,
+        "current": { "selected": true, "text": "All", "value": "$__all" }
+      }
+    ]
+  },
   "panels": [
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "Healthy Cluster Workers",
+      "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "green", "value": 2 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "count(up{job=\"stoikov-kv-workers\"} == 1)", "legendFormat": "UP" }]
+    },
+    {
+      "id": 11,
+      "type": "gauge",
+      "title": "Cluster SLO Goodput (%)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 100,
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 90 },
+              { "color": "green", "value": 95 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "stoikov_inference_goodput_percent{instance=~\"$instance\"}", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 12,
+      "type": "alertlist",
+      "title": "Active Cluster Alerts",
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 0 },
+      "options": {
+        "viewMode": "list",
+        "groupMode": "default",
+        "maxItems": 10,
+        "stateFilter": { "firing": true, "pending": true, "normal": true }
+      }
+    },
     {
       "id": 1,
       "type": "timeseries",
-      "title": "TTFT p95 (ms)",
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
-      "targets": [{ "expr": "stoikov_inference_ttft_p95_ms", "legendFormat": "{{engine}} / {{model}} ({{instance}})" }]
+      "title": "TTFT p95 (ms) — SLO <= 1000ms",
+      "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 4 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": { "thresholdsStyle": { "mode": "line" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 500 },
+              { "color": "red", "value": 1000 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "stoikov_inference_ttft_p95_ms{instance=~\"$instance\"}", "legendFormat": "{{instance}} ({{model}})" }]
     },
     {
       "id": 2,
       "type": "timeseries",
-      "title": "ITL p95 (ms)",
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
-      "targets": [{ "expr": "stoikov_inference_itl_p95_ms", "legendFormat": "{{engine}} / {{model}} ({{instance}})" }]
-    },
-    {
-      "id": 3,
-      "type": "gauge",
-      "title": "SLO Goodput (%)",
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
-      "targets": [{ "expr": "stoikov_inference_goodput_percent", "legendFormat": "{{instance}}" }]
+      "title": "ITL p95 (ms) — SLO <= 60ms",
+      "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 4 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": { "thresholdsStyle": { "mode": "line" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 40 },
+              { "color": "red", "value": 60 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "stoikov_inference_itl_p95_ms{instance=~\"$instance\"}", "legendFormat": "{{instance}} ({{model}})" }]
     },
     {
       "id": 4,
       "type": "timeseries",
       "title": "KV-Cache Memory Savings (%)",
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
-      "targets": [{ "expr": "stoikov_inference_kv_savings_percent", "legendFormat": "{{instance}}" }]
+      "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } },
+      "targets": [{ "expr": "stoikov_inference_kv_savings_percent{instance=~\"$instance\"}", "legendFormat": "{{instance}}" }]
     },
     {
       "id": 5,
       "type": "timeseries",
       "title": "Output Throughput (tok/s)",
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
-      "targets": [{ "expr": "stoikov_inference_output_tokens_per_sec", "legendFormat": "{{instance}}" }]
+      "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [{ "expr": "stoikov_inference_output_tokens_per_sec{instance=~\"$instance\"}", "legendFormat": "{{instance}}" }]
     },
     {
       "id": 6,
       "type": "timeseries",
       "title": "GPU VRAM Used (MiB)",
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
-      "targets": [{ "expr": "stoikov_gpu_vram_used_megabytes", "legendFormat": "{{node}} ({{instance}})" }]
+      "datasource": { "type": "prometheus", "uid": "prometheus-stoikov" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [{ "expr": "stoikov_gpu_vram_used_megabytes{instance=~\"$instance\"}", "legendFormat": "{{node}} ({{instance}})" }]
     }
   ]
 }

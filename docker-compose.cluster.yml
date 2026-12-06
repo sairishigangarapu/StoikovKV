@@ -49,6 +49,7 @@ services:
     image: prom/prometheus:v2.54.1
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus-alerts.yml:/etc/prometheus/prometheus-alerts.yml:ro
     ports:
       - "9090:9090"
     depends_on:
@@ -61,10 +62,11 @@ services:
       GF_SECURITY_ADMIN_USER: "admin"
       GF_SECURITY_ADMIN_PASSWORD: "stoikov-dev-change-me"
       GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
     volumes:
       - ./deploy/grafana-datasources.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
       - ./deploy/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/stoikov.yml:ro
+      - ./deploy/grafana-alerting.yml:/etc/grafana/provisioning/alerting/stoikov-alerts.yml:ro
       - ./deploy/grafana-dashboard.json:/var/lib/grafana/dashboards/stoikov-kv.json:ro
     ports:
       - "3000:3000"

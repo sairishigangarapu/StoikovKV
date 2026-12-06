@@ -1,0 +1,97 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: stoikov-kv-slo-alerts
+    folder: StoikovKV
+    interval: 10s
+    rules:
+      - uid: stoikov-ttft-p95-breach
+        title: High TTFT p95 (>1000ms)
+        condition: C
+        for: 30s
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "StoikovKV TTFT p95 exceeded 1000ms SLO"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus-stoikov
+            model:
+              expr: stoikov_inference_ttft_p95_ms
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [1000]
+              refId: C
+
+      - uid: stoikov-goodput-breach
+        title: SLO Goodput Below 95%
+        condition: C
+        for: 30s
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: stoikov-kv
+        annotations:
+          summary: "StoikovKV SLO Goodput dropped below 95%"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus-stoikov
+            model:
+              expr: stoikov_inference_goodput_percent
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [95]
+              refId: C
+
+      - uid: stoikov-worker-down
+        title: StoikovKV Worker Down
+        condition: C
+        for: 15s
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: stoikov-kv
+        annotations:
+          summary: "One or more StoikovKV worker containers are unreachable"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus-stoikov
+            model:
+              expr: up{job="stoikov-kv-workers"}
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [1]
+              refId: C

@@ -1,0 +1,63 @@
+groups:
+  - name: stoikov_kv_slo_and_cluster_alerts
+    interval: 10s
+    rules:
+      - alert: StoikovWorkerDown
+        expr: up{job="stoikov-kv-workers"} == 0
+        for: 15s
+        labels:
+          severity: critical
+          service: stoikov-kv
+        annotations:
+          summary: "StoikovKV worker {{ $labels.instance }} is DOWN"
+          description: "Prometheus failed to scrape {{ $labels.instance }} for >15s."
+
+      - alert: StoikovHighTTFTP95
+        expr: stoikov_inference_ttft_p95_ms > 1000
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "High TTFT p95 on {{ $labels.instance }} ({{ $value }} ms)"
+          description: "TTFT p95 exceeded 1000ms SLO threshold for >30s."
+
+      - alert: StoikovHighITLP95
+        expr: stoikov_inference_itl_p95_ms > 60
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "High ITL p95 on {{ $labels.instance }} ({{ $value }} ms)"
+          description: "Inter-token latency p95 exceeded 60ms SLO threshold for >30s."
+
+      - alert: StoikovSLOGoodputBreach
+        expr: stoikov_inference_goodput_percent < 95
+        for: 30s
+        labels:
+          severity: critical
+          service: stoikov-kv
+        annotations:
+          summary: "SLO Goodput breach on {{ $labels.instance }} ({{ $value }}%)"
+          description: "Cluster SLO goodput dropped below 95% for >30s."
+
+      - alert: StoikovHighVRAMPressure
+        expr: (stoikov_gpu_vram_used_megabytes / clamp_min(stoikov_gpu_vram_total_megabytes, 1)) > 0.85
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "High GPU VRAM utilization on {{ $labels.instance }}"
+          description: "VRAM exceeded 85% watermark; adaptive HiKVP spillover / router shedding should engage."
+
+      - alert: StoikovEventBusBackpressure
+        expr: increase(stoikov_event_bus_producer_dropped_total[5m]) > 0
+        for: 15s
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "Telemetry WAL producer dropping events on {{ $labels.instance }}"
+          description: "NonBlockingEventProducer dropped telemetry events under backpressure."
