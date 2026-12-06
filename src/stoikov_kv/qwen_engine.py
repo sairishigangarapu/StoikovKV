@@ -245,6 +245,7 @@ def triton_slab_kv_write_and_gqa_decode(
             HAS_SOFTCAP=has_softcap,
             HAS_WINDOW=has_window,
             num_warps=4,
+            num_stages=2,
         )
         return out
 
