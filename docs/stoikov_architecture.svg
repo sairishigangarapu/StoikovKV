@@ -1,0 +1,477 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1650 1320" width="1650" height="1320" font-family="Helvetica, Arial, sans-serif">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M0 0L10 5L0 10z" fill="#2B3A55"/>
+  </marker>
+  <style>
+    .ln{stroke:#2B3A55;stroke-width:1.4}
+    .teal{fill:#D3F1EC;stroke:#1F8A7D;stroke-width:1.3}
+    .rose{fill:#FDE0E4;stroke:#C2455A;stroke-width:1.3}
+    .violet{fill:#E6E0FB;stroke:#6B4FC8;stroke-width:1.3}
+    .lin{fill:#E4ECF7;stroke:#4F6D9A;stroke-width:1.3}
+    .norm{fill:#F5F1E8;stroke:#9A917F;stroke-width:1.3}
+    .op{fill:#FFE8B8;stroke:#C28A12;stroke-width:1.3}
+    .grp{fill:none;stroke:#8A97AD;stroke-width:1.1;stroke-dasharray:5 3}
+    text{fill:#222}
+  </style>
+</defs>
+
+<!-- Background -->
+<rect width="1650" height="1320" fill="#F5F7FA"/>
+
+<!-- Header -->
+<text x="40" y="38" text-anchor="start" font-size="20" fill="#222" font-weight="700">StoikovKV · Adaptive Per-Head KV-Cache Compression, Fused Triton Kernels &amp; Distributed Cluster Engine</text>
+<text x="40" y="62" text-anchor="start" font-size="13" fill="#555" font-weight="400">v0.3.2 · 3-Role Hybrid Evict-or-Encode (FP16 / H2O / ElasticLexico INT8) · Avellaneda-Stoikov + Hawkes + VPIN Control · Adaptive HiKVP · Zero-Pickle Cluster Serving</text>
+
+<!-- ==================== LEFT COLUMN: MACRO CLUSTER & SERVING STACK ==================== -->
+<rect x="60" y="102" width="340" height="36" rx="10" class="op"/>
+<text x="230" y="124" text-anchor="middle" font-size="12" font-weight="700">Streamed Tokens (SSE) + Prometheus / Grafana SLOs</text>
+
+<rect x="60" y="164" width="340" height="44" rx="10" class="lin"/>
+<text x="230" y="183" text-anchor="middle" font-size="11.5" font-weight="700">Non-Blocking Event Bus &amp; Economics Engine</text>
+<text x="230" y="198" text-anchor="middle" font-size="10.5" fill="#444">Segmented WAL / Redpanda Kafka → TTFT/ITL p95 &amp; 6 Alerts</text>
+
+<rect x="52" y="234" width="356" height="536" rx="10" fill="#FAFAFA" stroke="#555" stroke-width="1.5"/>
+<text x="230" y="256" text-anchor="middle" font-size="13" fill="#222" font-weight="700">StoikovKV GPU Inference Worker</text>
+
+<!-- Group 1: Fused Decode & Speculation -->
+<rect x="64" y="274" width="332" height="92" rx="8" class="grp"/>
+<text x="76" y="292" text-anchor="start" font-size="11" fill="#555" font-weight="700">Fused Triton Decode &amp; Matryoshka Speculation</text>
+<rect x="78" y="306" width="144" height="46" rx="8" class="violet"/>
+<text x="150" y="325" text-anchor="middle" font-size="11" font-weight="700">Universal Triton SDPA</text>
+<text x="150" y="340" text-anchor="middle" font-size="10" fill="#444">GQA · MLA · Softcap · Win</text>
+<rect x="236" y="306" width="146" height="46" rx="8" class="op"/>
+<text x="309" y="325" text-anchor="middle" font-size="11" font-weight="700">Matryoshka Spec</text>
+<text x="309" y="340" text-anchor="middle" font-size="10" fill="#444">s=4 draft → s=16 verify</text>
+
+<!-- Group 2: Per-Head 3-Tier KV Matrix -->
+<rect x="64" y="388" width="332" height="122" rx="8" class="grp"/>
+<text x="76" y="406" text-anchor="start" font-size="11" fill="#555" font-weight="700">Per-Head 3-Role KV Cache (78–85% HBM Saved)</text>
+<!-- Row 1 of head badges -->
+<rect x="82" y="420" width="30" height="28" rx="4" class="violet"/>
+<text x="97" y="439" text-anchor="middle" font-size="12.5" font-weight="700">R</text>
+<rect x="118" y="420" width="30" height="28" rx="4" class="rose"/>
+<text x="133" y="439" text-anchor="middle" font-size="12.5" font-weight="700">P</text>
+<rect x="154" y="420" width="30" height="28" rx="4" class="rose"/>
+<text x="169" y="439" text-anchor="middle" font-size="12.5" font-weight="700">P</text>
+<rect x="190" y="420" width="30" height="28" rx="4" class="teal"/>
+<text x="205" y="439" text-anchor="middle" font-size="12.5" font-weight="700">D</text>
+<rect x="226" y="420" width="30" height="28" rx="4" class="teal"/>
+<text x="241" y="439" text-anchor="middle" font-size="12.5" font-weight="700">D</text>
+<rect x="262" y="420" width="30" height="28" rx="4" class="teal"/>
+<text x="277" y="439" text-anchor="middle" font-size="12.5" font-weight="700">D</text>
+<text x="306" y="439" text-anchor="start" font-size="14" font-weight="700">×L layers</text>
+<!-- Local FP16 Window bar -->
+<rect x="82" y="460" width="296" height="36" rx="8" class="norm"/>
+<text x="230" y="476" text-anchor="middle" font-size="11" font-weight="700">Local FP16 Sliding Window (n_b = 64)</text>
+<text x="230" y="490" text-anchor="middle" font-size="10" fill="#555">Sink Gate (+100) · Rarity Anchors · Lossless crop() Ring</text>
+
+<!-- Group 3: Stochastic Control & Adaptive HiKVP -->
+<rect x="64" y="532" width="332" height="104" rx="8" class="grp"/>
+<text x="76" y="550" text-anchor="start" font-size="11" fill="#555" font-weight="700">Stochastic Control &amp; Adaptive Tiering</text>
+<rect x="78" y="564" width="144" height="58" rx="8" class="rose"/>
+<text x="150" y="582" text-anchor="middle" font-size="11" font-weight="700">Stoikov Controller</text>
+<text x="150" y="596" text-anchor="middle" font-size="9.8" fill="#444">GLFT · Hawkes · VPIN</text>
+<text x="150" y="610" text-anchor="middle" font-size="9.8" fill="#444">β_t, keep_ratio, s_t</text>
+<rect x="236" y="564" width="146" height="58" rx="8" class="teal"/>
+<text x="309" y="582" text-anchor="middle" font-size="11" font-weight="700">Adaptive HiKVP</text>
+<text x="309" y="596" text-anchor="middle" font-size="9.8" fill="#444">mode=auto (zero PCIe)</text>
+<text x="309" y="610" text-anchor="middle" font-size="9.8" fill="#444">seq≥16K | VRAM≥80%</text>
+
+<!-- Group 4: Multi-Model Backends -->
+<rect x="64" y="656" width="332" height="96" rx="8" class="grp"/>
+<text x="76" y="674" text-anchor="start" font-size="11" fill="#555" font-weight="700">Supported Model &amp; Serving Backends</text>
+<rect x="78" y="688" width="92" height="48" rx="8" class="lin"/>
+<text x="124" y="709" text-anchor="middle" font-size="10.5" font-weight="700">Qwen / Llama</text>
+<text x="124" y="723" text-anchor="middle" font-size="9.5" fill="#444">Native GQA</text>
+<rect x="184" y="688" width="92" height="48" rx="8" class="lin"/>
+<text x="230" y="709" text-anchor="middle" font-size="10.5" font-weight="700">EKA-1 52L</text>
+<text x="230" y="723" text-anchor="middle" font-size="9.5" fill="#444">Mamba+MLA</text>
+<rect x="290" y="688" width="92" height="48" rx="8" class="lin"/>
+<text x="336" y="709" text-anchor="middle" font-size="10.5" font-weight="700">vLLM V1</text>
+<text x="336" y="723" text-anchor="middle" font-size="9.5" fill="#444">KVConnector</text>
+
+<!-- Arrows inside left column -->
+<line x1="230" y1="656" x2="230" y2="638" class="ln" marker-end="url(#arr)"/>
+<line x1="230" y1="532" x2="230" y2="512" class="ln" marker-end="url(#arr)"/>
+<line x1="230" y1="388" x2="230" y2="368" class="ln" marker-end="url(#arr)"/>
+<line x1="230" y1="234" x2="230" y2="210" class="ln" marker-end="url(#arr)"/>
+<line x1="230" y1="164" x2="230" y2="140" class="ln" marker-end="url(#arr)"/>
+
+<!-- Prefix-Aware Router & Input -->
+<rect x="60" y="802" width="340" height="48" rx="10" class="lin"/>
+<text x="230" y="822" text-anchor="middle" font-size="11.5" font-weight="700">Prefix-Aware L7 Cluster Router</text>
+<text x="230" y="838" text-anchor="middle" font-size="10.5" fill="#444">BLAKE2b sticky affinity · VRAM shedding · failover</text>
+
+<rect x="60" y="884" width="340" height="36" rx="10" class="norm"/>
+<text x="230" y="906" text-anchor="middle" font-size="11.5">Incoming Prompt / Multi-Turn Session (API + Security Guard)</text>
+
+<line x1="230" y1="884" x2="230" y2="852" class="ln" marker-end="url(#arr)"/>
+<line x1="230" y1="802" x2="230" y2="772" class="ln" marker-end="url(#arr)"/>
+<text x="242" y="791" text-anchor="start" font-size="10" fill="#666" font-style="italic">sticky node hit or P2P KV transfer</text>
+
+<!-- Legend -->
+<text x="40" y="965" text-anchor="start" font-size="13" fill="#222" font-weight="700">Legend</text>
+<rect x="40" y="982" width="24" height="22" rx="4" class="violet"/>
+<text x="52" y="998" text-anchor="middle" font-size="12" font-weight="700">R</text>
+<text x="74" y="998" text-anchor="start" font-size="12">Retrieval FP16 head (Tier 0)</text>
+
+<rect x="40" y="1012" width="24" height="22" rx="4" class="rose"/>
+<text x="52" y="1028" text-anchor="middle" font-size="12" font-weight="700">P</text>
+<text x="74" y="1028" text-anchor="start" font-size="12">Peaked H2O head (Tier 1)</text>
+
+<rect x="40" y="1042" width="24" height="22" rx="4" class="teal"/>
+<text x="52" y="1058" text-anchor="middle" font-size="12" font-weight="700">D</text>
+<text x="74" y="1058" text-anchor="start" font-size="12">Diffuse Lexico INT8 head (Tier 2)</text>
+
+<rect x="268" y="982" width="24" height="22" rx="4" class="lin"/>
+<text x="300" y="998" text-anchor="start" font-size="12">Routing / Serving</text>
+
+<rect x="268" y="1012" width="24" height="22" rx="4" class="norm"/>
+<text x="300" y="1028" text-anchor="start" font-size="12">Window / Buffer</text>
+
+<rect x="268" y="1042" width="24" height="22" rx="4" class="op"/>
+<text x="300" y="1058" text-anchor="start" font-size="12">Fused Kernel / Op</text>
+
+<rect x="40" y="1076" width="32" height="26" rx="13" fill="#fff" stroke="#2B3A55" stroke-width="1.3"/>
+<rect x="52" y="1084" width="8" height="10" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+<text x="82" y="1094" text-anchor="start" font-size="12">Persistent KV state (HBM / HiKVP / Shared Tier)</text>
+
+<rect x="40" y="1116" width="368" height="164" rx="10" fill="#fff" stroke="#8A97AD" stroke-width="1.2"/>
+<text x="56" y="1139" text-anchor="start" font-size="12" font-weight="700">Verified Production Metrics (v0.3.2)</text>
+<text x="56" y="1161" text-anchor="start" font-size="11.2" fill="#333">• EKA-1 52L (4K): 83.5% KV saved · 4/4 NIAH (H2O: 2/4)</text>
+<text x="56" y="1181" text-anchor="start" font-size="11.2" fill="#333">• EKA-1 6L MLA (16K): 4.02× fused Triton decode speedup</text>
+<text x="56" y="1201" text-anchor="start" font-size="11.2" fill="#333">• Zero-OOM streaming: 2.97 GiB resident VRAM (49 GiB ckpt)</text>
+<text x="56" y="1221" text-anchor="start" font-size="11.2" fill="#333">• Verification: 61/61 tests · 6/6 (100%) mutation kill score</text>
+<text x="56" y="1241" text-anchor="start" font-size="11.2" fill="#333">• Security: 0 pickle (CRC32 wire) · 8/8 hardening invariants</text>
+<text x="56" y="1261" text-anchor="start" font-size="11.2" fill="#333">• Telemetry: CNCF prometheus_client + NVIDIA NVML verified</text>
+
+<!-- ==================== CARD (a): WRITE-TIME PROBE & 3-ROLE ROUTER ==================== -->
+<g transform="translate(450,90)">
+  <rect x="3" y="4" width="580" height="560" rx="14" fill="#000" opacity="0.06"/>
+  <rect x="0" y="0" width="580" height="560" rx="14" fill="#fff" stroke="#1F8A7D" stroke-width="1.6"/>
+  <path d="M0 14a14 14 0 0 1 14-14H566a14 14 0 0 1 14 14V34H0z" fill="#1F8A7D" fill-opacity="0.14"/>
+  <rect x="0" y="0" width="9" height="560" rx="4" fill="#1F8A7D"/>
+  <text x="22" y="23" text-anchor="start" font-size="14.5" font-weight="700">(a) Write-Time Subspace Probe &amp; 3-Role Head Router</text>
+
+  <!-- Cache legend pill -->
+  <rect x="410" y="6" width="26" height="22" rx="11" fill="#fff" stroke="#2B3A55" stroke-width="1.2"/>
+  <rect x="419" y="12" width="8" height="10" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <text x="444" y="21" text-anchor="start" font-size="10.5" fill="#444">Kept in KV cache</text>
+
+  <!-- Input KV pill -->
+  <rect x="215" y="502" width="150" height="28" rx="14" fill="#fff" stroke="#2B3A55" stroke-width="1.3"/>
+  <rect x="230" y="511" width="8" height="10" rx="2" fill="#4B7BD0"/>
+  <rect x="250" y="507" width="8" height="17" rx="2" fill="#4B7BD0"/>
+  <text x="290" y="520" text-anchor="middle" font-size="12.5">···</text>
+  <rect x="322" y="511" width="8" height="10" rx="2" fill="#4B7BD0"/>
+  <rect x="342" y="509" width="8" height="14" rx="2" fill="#4B7BD0"/>
+  <text x="206" y="520" text-anchor="end" font-size="12.5" font-style="italic" font-weight="700">K_t, V_t</text>
+  <text x="374" y="520" text-anchor="start" font-size="11" fill="#555">[B, H_kv, T, D]</text>
+
+  <!-- Subspace Probe -->
+  <rect x="120" y="424" width="340" height="48" rx="10" class="op"/>
+  <text x="290" y="444" text-anchor="middle" font-size="11.5" font-weight="700">Write-Time Subspace Probe (Zero Attention Matrix)</text>
+  <text x="290" y="460" text-anchor="middle" font-size="10.5" fill="#444">V_i(t) = σ(kᵀu₁) · ‖U_Qᵀ k‖₂ · ‖v‖₂  +  Sink(+100) + Rarity</text>
+  <line x1="290" y1="502" x2="290" y2="474" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Local FP16 Window -->
+  <rect x="145" y="346" width="290" height="44" rx="10" class="norm"/>
+  <text x="290" y="365" text-anchor="middle" font-size="11.5" font-weight="700">Local FP16 Sliding Window  (n_b = 64)</text>
+  <text x="290" y="380" text-anchor="middle" font-size="10.5" fill="#555">Ring buffer preserves last 32 tokens for lossless crop()</text>
+  <line x1="290" y1="424" x2="290" y2="392" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Overflow split -->
+  <path d="M290 346V318M110 318H470" class="ln" fill="none"/>
+  <line x1="110" y1="318" x2="110" y2="290" class="ln" marker-end="url(#arr)"/>
+  <line x1="290" y1="318" x2="290" y2="290" class="ln" marker-end="url(#arr)"/>
+  <line x1="470" y1="318" x2="470" y2="290" class="ln" marker-end="url(#arr)"/>
+  <text x="298" y="335" text-anchor="start" font-size="10" fill="#555" font-style="italic">overflow flush (aged tokens)</text>
+
+  <!-- Tier 0 -->
+  <rect x="30" y="162" width="160" height="126" rx="10" class="violet"/>
+  <text x="110" y="182" text-anchor="middle" font-size="11.5" font-weight="700">Tier 0 · Retrieval</text>
+  <text x="110" y="198" text-anchor="middle" font-size="10" fill="#444">ROLE_RETRIEVAL_FP16</text>
+  <text x="110" y="218" text-anchor="middle" font-size="10.2">100% Lossless FP16</text>
+  <text x="110" y="234" text-anchor="middle" font-size="10.2">Exact needle recall</text>
+  <text x="110" y="252" text-anchor="middle" font-size="9.8" fill="#555">Auto-spills to HiKVP</text>
+  <text x="110" y="266" text-anchor="middle" font-size="9.8" fill="#555">under VRAM watermark</text>
+
+  <!-- Tier 1 -->
+  <rect x="210" y="162" width="160" height="126" rx="10" class="rose"/>
+  <text x="290" y="182" text-anchor="middle" font-size="11.5" font-weight="700">Tier 1 · Peaked H2O</text>
+  <text x="290" y="198" text-anchor="middle" font-size="10" fill="#444">ROLE_PEAKED_H2O</text>
+  <text x="290" y="218" text-anchor="middle" font-size="10.2">Top-k Heavy Hitters</text>
+  <text x="290" y="234" text-anchor="middle" font-size="10.2">k = keep_ratio · L</text>
+  <text x="290" y="252" text-anchor="middle" font-size="9.8" fill="#555">Bounded prefill decay</text>
+  <text x="290" y="266" text-anchor="middle" font-size="9.8" fill="#555">floor ≥ 0.35 (anchors)</text>
+
+  <!-- Tier 2 -->
+  <rect x="390" y="162" width="160" height="126" rx="10" class="teal"/>
+  <text x="470" y="182" text-anchor="middle" font-size="11.5" font-weight="700">Tier 2 · Lexico INT8</text>
+  <text x="470" y="198" text-anchor="middle" font-size="10" fill="#444">ROLE_DIFFUSE_LEXICO</text>
+  <text x="470" y="218" text-anchor="middle" font-size="10.2">1-Step ElasticNet</text>
+  <text x="470" y="234" text-anchor="middle" font-size="10.2">z = S_λ₁(W_ridge x)</text>
+  <text x="470" y="252" text-anchor="middle" font-size="9.8" fill="#555">Top-s INT8 + FP16 scale</text>
+  <text x="470" y="266" text-anchor="middle" font-size="9.8" fill="#555">3s + 2 bytes / vector</text>
+
+  <!-- Cached state pills at top of Card (a) -->
+  <line x1="110" y1="162" x2="110" y2="122" class="ln" marker-end="url(#arr)"/>
+  <line x1="290" y1="162" x2="290" y2="122" class="ln" marker-end="url(#arr)"/>
+  <line x1="470" y1="162" x2="470" y2="122" class="ln" marker-end="url(#arr)"/>
+
+  <rect x="64" y="88" width="92" height="30" rx="15" fill="#fff" stroke="#2B3A55" stroke-width="1.3"/>
+  <rect x="78" y="98" width="8" height="10" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <rect x="96" y="95" width="8" height="16" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <rect x="114" y="98" width="8" height="10" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <rect x="132" y="96" width="8" height="14" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <text x="110" y="76" text-anchor="middle" font-size="11" font-style="italic">FP16 / HiKVP Pages</text>
+
+  <rect x="244" y="88" width="92" height="30" rx="15" fill="#fff" stroke="#2B3A55" stroke-width="1.3"/>
+  <rect x="262" y="95" width="8" height="16" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <text x="290" y="107" text-anchor="middle" font-size="12">···</text>
+  <rect x="310" y="97" width="8" height="12" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <text x="290" y="76" text-anchor="middle" font-size="11" font-style="italic">Compact H2O Slab</text>
+
+  <rect x="424" y="88" width="92" height="30" rx="15" fill="#fff" stroke="#2B3A55" stroke-width="1.3"/>
+  <rect x="444" y="98" width="8" height="10" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <rect x="488" y="98" width="8" height="10" rx="2" fill="#F2B24C" stroke="#9C6A12" stroke-width="1"/>
+  <text x="470" y="107" text-anchor="middle" font-size="11">i8</text>
+  <text x="470" y="76" text-anchor="middle" font-size="11" font-style="italic">Sparse (Idx, Val_i8, σ)</text>
+</g>
+
+<!-- ==================== CARD (b): AVELLANEDA-STOIKOV + HAWKES + VPIN CONTROLLER ==================== -->
+<g transform="translate(1050,90)">
+  <rect x="3" y="4" width="580" height="560" rx="14" fill="#000" opacity="0.06"/>
+  <rect x="0" y="0" width="580" height="560" rx="14" fill="#fff" stroke="#C2455A" stroke-width="1.6"/>
+  <path d="M0 14a14 14 0 0 1 14-14H566a14 14 0 0 1 14 14V34H0z" fill="#C2455A" fill-opacity="0.14"/>
+  <rect x="0" y="0" width="9" height="560" rx="4" fill="#C2455A"/>
+  <text x="22" y="23" text-anchor="start" font-size="14.5" font-weight="700">(b) Avellaneda-Stoikov + Hawkes + VPIN Regime Controller</text>
+
+  <!-- Input stream -->
+  <rect x="135" y="498" width="310" height="34" rx="10" class="norm"/>
+  <text x="290" y="519" text-anchor="middle" font-size="11.5">Layer-0 Feature Energy e_t  +  Context Length L  +  VRAM %</text>
+
+  <!-- Split into 2 branches -->
+  <path d="M290 498V476M155 476H425" class="ln" fill="none"/>
+  <line x1="155" y1="476" x2="155" y2="450" class="ln" marker-end="url(#arr)"/>
+  <line x1="425" y1="476" x2="425" y2="450" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Left branch: Topic Shift & Hawkes/VPIN -->
+  <rect x="35" y="254" width="240" height="194" rx="8" class="grp"/>
+  <text x="47" y="272" text-anchor="start" font-size="11" font-weight="700">Regime Shift &amp; Toxicity</text>
+
+  <rect x="50" y="394" width="210" height="44" rx="10" class="lin"/>
+  <text x="155" y="413" text-anchor="middle" font-size="11" font-weight="700">Dual-EMA Drift Z-Score</text>
+  <text x="155" y="428" text-anchor="middle" font-size="10" fill="#444">z_t = (Δ_t − μ_ema) / σ_ema</text>
+
+  <rect x="50" y="330" width="210" height="44" rx="10" class="rose"/>
+  <text x="155" y="349" text-anchor="middle" font-size="11" font-weight="700">Hawkes Jump Intensity λ_t</text>
+  <text x="155" y="364" text-anchor="middle" font-size="10" fill="#444">Self-exciting burst clustering</text>
+
+  <rect x="50" y="282" width="210" height="32" rx="10" class="op"/>
+  <text x="155" y="302" text-anchor="middle" font-size="10.8" font-weight="700">VPIN Toxicity ∈ [0, 1] → β_t</text>
+
+  <line x1="155" y1="394" x2="155" y2="376" class="ln" marker-end="url(#arr)"/>
+  <line x1="155" y1="330" x2="155" y2="316" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Right branch: Inventory & GLFT -->
+  <rect x="305" y="254" width="240" height="194" rx="8" class="grp"/>
+  <text x="317" y="272" text-anchor="start" font-size="11" font-weight="700">HBM Inventory &amp; GLFT</text>
+
+  <rect x="320" y="394" width="210" height="44" rx="10" class="lin"/>
+  <text x="425" y="413" text-anchor="middle" font-size="11" font-weight="700">Inventory Skew q_t ∈ [−1, 1]</text>
+  <text x="425" y="428" text-anchor="middle" font-size="10" fill="#444">q_t = (L − L_target) / L_target</text>
+
+  <rect x="320" y="330" width="210" height="44" rx="10" class="op"/>
+  <text x="425" y="349" text-anchor="middle" font-size="11" font-weight="700">GLFT Optimal Half-Spread</text>
+  <text x="425" y="364" text-anchor="middle" font-size="10" fill="#444">δ*_t + non-neg liquidity rebate</text>
+
+  <rect x="320" y="282" width="210" height="32" rx="10" class="teal"/>
+  <text x="425" y="302" text-anchor="middle" font-size="10.8" font-weight="700">HiKVP Watermark Probe</text>
+
+  <line x1="425" y1="394" x2="425" y2="376" class="ln" marker-end="url(#arr)"/>
+  <line x1="425" y1="330" x2="425" y2="316" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Merge into Stoikov Control Step -->
+  <path d="M155 254V228H425V254" class="ln" fill="none"/>
+  <line x1="290" y1="228" x2="290" y2="202" class="ln" marker-end="url(#arr)"/>
+
+  <rect x="90" y="148" width="400" height="52" rx="10" class="rose"/>
+  <text x="290" y="170" text-anchor="middle" font-size="12" font-weight="700">Stoikov Optimal Eviction &amp; Sparsity Law</text>
+  <text x="290" y="188" text-anchor="middle" font-size="10.5" fill="#444">Reservation threshold r_t = s_0 − q_t · γ σ² · (T − t) − δ*_t</text>
+
+  <!-- 3 Control Outputs -->
+  <path d="M290 148V124M110 124H470" class="ln" fill="none"/>
+  <line x1="110" y1="124" x2="110" y2="100" class="ln" marker-end="url(#arr)"/>
+  <line x1="290" y1="124" x2="290" y2="100" class="ln" marker-end="url(#arr)"/>
+  <line x1="470" y1="124" x2="470" y2="100" class="ln" marker-end="url(#arr)"/>
+
+  <rect x="35" y="54" width="150" height="44" rx="10" class="norm"/>
+  <text x="110" y="73" text-anchor="middle" font-size="11" font-weight="700">Decay β_t</text>
+  <text x="110" y="88" text-anchor="middle" font-size="10" fill="#555">0.99 stable / 0.65 shift</text>
+
+  <rect x="215" y="54" width="150" height="44" rx="10" class="norm"/>
+  <text x="290" y="73" text-anchor="middle" font-size="11" font-weight="700">H2O keep_ratio</text>
+  <text x="290" y="88" text-anchor="middle" font-size="10" fill="#555">Dynamic ∈ [0.05, 1.0]</text>
+
+  <rect x="395" y="54" width="150" height="44" rx="10" class="teal"/>
+  <text x="470" y="73" text-anchor="middle" font-size="11" font-weight="700">HiKVP Auto-Spill</text>
+  <text x="470" y="88" text-anchor="middle" font-size="10" fill="#444">seq≥16K or VRAM≥80%</text>
+</g>
+
+<!-- ==================== CARD (c): FUSED TRITON KERNEL & MATRYOSHKA SPECULATION ==================== -->
+<g transform="translate(450,670)">
+  <rect x="3" y="4" width="580" height="610" rx="14" fill="#000" opacity="0.06"/>
+  <rect x="0" y="0" width="580" height="610" rx="14" fill="#fff" stroke="#6B4FC8" stroke-width="1.6"/>
+  <path d="M0 14a14 14 0 0 1 14-14H566a14 14 0 0 1 14 14V34H0z" fill="#6B4FC8" fill-opacity="0.14"/>
+  <rect x="0" y="0" width="9" height="610" rx="4" fill="#6B4FC8"/>
+  <text x="22" y="23" text-anchor="start" font-size="14.5" font-weight="700">(c) Universal Fused Triton Decode Kernel &amp; Matryoshka Spec</text>
+
+  <!-- Inputs at bottom -->
+  <rect x="36" y="538" width="118" height="44" rx="10" class="lin"/>
+  <text x="95" y="557" text-anchor="middle" font-size="11" font-weight="700">Query q_t</text>
+  <text x="95" y="572" text-anchor="middle" font-size="10" fill="#444">[B, H_q, D]</text>
+
+  <rect x="174" y="538" width="152" height="44" rx="10" class="norm"/>
+  <text x="250" y="557" text-anchor="middle" font-size="11" font-weight="700">FP16 Local + H2O</text>
+  <text x="250" y="572" text-anchor="middle" font-size="10" fill="#444">Compact HBM Slab</text>
+
+  <rect x="346" y="538" width="198" height="44" rx="10" class="teal"/>
+  <text x="445" y="557" text-anchor="middle" font-size="11" font-weight="700">Lexico INT8 (Idx, Val_i8, σ)</text>
+  <text x="445" y="572" text-anchor="middle" font-size="10" fill="#444">+ Universal Dict D_l [D, N]</text>
+
+  <!-- On-the-fly SRAM reconstruction -->
+  <rect x="330" y="446" width="224" height="58" rx="10" class="violet"/>
+  <text x="442" y="467" text-anchor="middle" font-size="11.5" font-weight="700">On-the-Fly SRAM Dequant</text>
+  <text x="442" y="483" text-anchor="middle" font-size="10.2" fill="#444">K̃ = Σ_j (val_i8 · σ) · D_l[:, idx_j]</text>
+  <text x="442" y="497" text-anchor="middle" font-size="9.8" fill="#555">Zero FP16 HBM materialization!</text>
+
+  <line x1="445" y1="538" x2="445" y2="506" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Unified Triton Kernel Box -->
+  <rect x="44" y="294" width="496" height="118" rx="12" class="op"/>
+  <text x="292" y="318" text-anchor="middle" font-size="12.5" font-weight="700">Single-Pass Fused Online-Softmax Triton Kernel</text>
+  <text x="292" y="338" text-anchor="middle" font-size="11" fill="#333">O_t = FlashAttention(q_t, [K_local ‖ K_H2O ‖ K̃_lex], [V_local ‖ V_H2O ‖ Ṽ_lex])</text>
+
+  <!-- Architecture capability pills inside Triton box -->
+  <rect x="64" y="354" width="104" height="42" rx="8" fill="#fff" stroke="#C28A12" stroke-width="1.2"/>
+  <text x="116" y="372" text-anchor="middle" font-size="10.2" font-weight="700">HAS_MLA_PE</text>
+  <text x="116" y="386" text-anchor="middle" font-size="9.5" fill="#555">Asym K/V + PE</text>
+
+  <rect x="180" y="354" width="104" height="42" rx="8" fill="#fff" stroke="#C28A12" stroke-width="1.2"/>
+  <text x="232" y="372" text-anchor="middle" font-size="10.2" font-weight="700">HAS_SOFTCAP</text>
+  <text x="232" y="386" text-anchor="middle" font-size="9.5" fill="#555">Gemma tanh</text>
+
+  <rect x="296" y="354" width="104" height="42" rx="8" fill="#fff" stroke="#C28A12" stroke-width="1.2"/>
+  <text x="348" y="372" text-anchor="middle" font-size="10.2" font-weight="700">HAS_WINDOW</text>
+  <text x="348" y="386" text-anchor="middle" font-size="9.5" fill="#555">Sliding Attn</text>
+
+  <rect x="412" y="354" width="110" height="42" rx="8" fill="#fff" stroke="#C28A12" stroke-width="1.2"/>
+  <text x="467" y="372" text-anchor="middle" font-size="10.2" font-weight="700">BLOCK_D Guard</text>
+  <text x="467" y="386" text-anchor="middle" font-size="9.5" fill="#555">D∈[64..256] OOB=0</text>
+
+  <line x1="95" y1="538" x2="95" y2="414" class="ln" marker-end="url(#arr)"/>
+  <line x1="250" y1="538" x2="250" y2="414" class="ln" marker-end="url(#arr)"/>
+  <line x1="442" y1="446" x2="442" y2="414" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Matryoshka Speculative Decoding section -->
+  <rect x="44" y="114" width="496" height="148" rx="10" class="grp"/>
+  <text x="60" y="134" text-anchor="start" font-size="11.5" font-weight="700">Matryoshka Self-Speculative Decoding (Zero Extra Draft Model)</text>
+
+  <rect x="64" y="150" width="206" height="94" rx="10" class="teal"/>
+  <text x="167" y="172" text-anchor="middle" font-size="11.5" font-weight="700">1. Fast Draft Pass (γ steps)</text>
+  <text x="167" y="190" text-anchor="middle" font-size="10.2" fill="#444">Top s=4 Lexico atoms only</text>
+  <text x="167" y="206" text-anchor="middle" font-size="10.2" fill="#444">HiKVP draft_zero_pcie = True</text>
+  <text x="167" y="224" text-anchor="middle" font-size="10" fill="#555">(Zero CPU/NVMe stalls)</text>
+
+  <rect x="314" y="150" width="206" height="94" rx="10" class="violet"/>
+  <text x="417" y="172" text-anchor="middle" font-size="11.5" font-weight="700">2. Parallel Verify Pass</text>
+  <text x="417" y="190" text-anchor="middle" font-size="10.2" fill="#444">Full s=16 atoms + HiKVP</text>
+  <text x="417" y="206" text-anchor="middle" font-size="10.2" fill="#444">Exact rejection sampling</text>
+  <text x="417" y="224" text-anchor="middle" font-size="10" fill="#555">Lossless crop() rollback</text>
+
+  <line x1="270" y1="197" x2="312" y2="197" class="ln" marker-end="url(#arr)"/>
+  <line x1="292" y1="294" x2="292" y2="264" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Output -->
+  <rect x="165" y="54" width="254" height="36" rx="14" fill="#fff" stroke="#2B3A55" stroke-width="1.4"/>
+  <text x="292" y="77" text-anchor="middle" font-size="12" font-weight="700">Verified Output Tokens  y_t</text>
+  <line x1="292" y1="114" x2="292" y2="92" class="ln" marker-end="url(#arr)"/>
+</g>
+
+<!-- ==================== CARD (d): DISTRIBUTED CLUSTER, TRANSPORT & TELEMETRY ==================== -->
+<g transform="translate(1050,670)">
+  <rect x="3" y="4" width="580" height="610" rx="14" fill="#000" opacity="0.06"/>
+  <rect x="0" y="0" width="580" height="610" rx="14" fill="#fff" stroke="#4F6D9A" stroke-width="1.6"/>
+  <path d="M0 14a14 14 0 0 1 14-14H566a14 14 0 0 1 14 14V34H0z" fill="#4F6D9A" fill-opacity="0.14"/>
+  <rect x="0" y="0" width="9" height="610" rx="4" fill="#4F6D9A"/>
+  <text x="22" y="23" text-anchor="start" font-size="14.5" font-weight="700">(d) Distributed Cluster Plane, Cold Tier &amp; Observability</text>
+
+  <!-- Control Plane: Router -->
+  <rect x="44" y="514" width="496" height="68" rx="10" class="lin"/>
+  <text x="292" y="538" text-anchor="middle" font-size="12" font-weight="700">Prefix-Aware L7 Cluster Router  (/api/v1/router/*)</text>
+  <text x="292" y="556" text-anchor="middle" font-size="10.5" fill="#444">BLAKE2b Prefix Affinity · LRU+TTL Table · VRAM Shedding (≥90%) · Health Failover</text>
+  <text x="292" y="572" text-anchor="middle" font-size="10" fill="#555">Disaggregated role routing: prefill | decode | both</text>
+
+  <!-- Data Plane: P2P Prefill -> Decode -->
+  <rect x="44" y="348" width="496" height="136" rx="10" class="grp"/>
+  <text x="60" y="368" text-anchor="start" font-size="11.5" font-weight="700">Data Plane · Peer-to-Peer Disaggregated KV Transfer</text>
+
+  <rect x="64" y="384" width="144" height="82" rx="10" class="violet"/>
+  <text x="136" y="408" text-anchor="middle" font-size="11.5" font-weight="700">Prefill Node</text>
+  <text x="136" y="425" text-anchor="middle" font-size="10" fill="#444">GPU Worker 1</text>
+  <text x="136" y="442" text-anchor="middle" font-size="9.8" fill="#555">Compresses KV</text>
+  <text x="136" y="456" text-anchor="middle" font-size="9.8" fill="#555">(4–6× smaller)</text>
+
+  <rect x="232" y="394" width="120" height="62" rx="10" class="op"/>
+  <text x="292" y="414" text-anchor="middle" font-size="10.5" font-weight="700">KVTransport</text>
+  <text x="292" y="429" text-anchor="middle" font-size="9.5" fill="#444">Zero-Pickle</text>
+  <text x="292" y="443" text-anchor="middle" font-size="9.5" fill="#444">CRC32 · TCP/NCCL</text>
+
+  <rect x="376" y="384" width="144" height="82" rx="10" class="violet"/>
+  <text x="448" y="408" text-anchor="middle" font-size="11.5" font-weight="700">Decode Node</text>
+  <text x="448" y="425" text-anchor="middle" font-size="10" fill="#444">GPU Worker 2</text>
+  <text x="448" y="442" text-anchor="middle" font-size="9.8" fill="#555">Fused Triton</text>
+  <text x="448" y="456" text-anchor="middle" font-size="9.8" fill="#555">Decode Loop</text>
+
+  <line x1="208" y1="425" x2="230" y2="425" class="ln" marker-end="url(#arr)"/>
+  <line x1="352" y1="425" x2="374" y2="425" class="ln" marker-end="url(#arr)"/>
+  <line x1="136" y1="514" x2="136" y2="468" class="ln" marker-end="url(#arr)"/>
+  <line x1="448" y1="514" x2="448" y2="468" class="ln" marker-end="url(#arr)"/>
+
+  <!-- Shared Cold Tier -->
+  <rect x="44" y="250" width="496" height="68" rx="10" class="teal"/>
+  <text x="292" y="274" text-anchor="middle" font-size="12" font-weight="700">Shared Cold KV Tier  (SharedColdTierStore · NVMe-oF / Lustre)</text>
+  <text x="292" y="292" text-anchor="middle" font-size="10.5" fill="#444">Atomic rename writes · CRC32 verified .skv prefix pages · Cross-node warm-load</text>
+  <text x="292" y="307" text-anchor="middle" font-size="10" fill="#555">Zero pickle deserialization (CWE-502 immune)</text>
+
+  <line x1="136" y1="348" x2="136" y2="320" class="ln" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <line x1="448" y1="348" x2="448" y2="320" class="ln" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- Telemetry & Observability Plane -->
+  <rect x="44" y="54" width="496" height="168" rx="10" class="grp"/>
+  <text x="60" y="74" text-anchor="start" font-size="11.5" font-weight="700">Telemetry Plane · Event Bus, Prometheus &amp; Grafana Alerting</text>
+
+  <rect x="64" y="152" width="206" height="54" rx="10" class="norm"/>
+  <text x="167" y="173" text-anchor="middle" font-size="11" font-weight="700">Segmented WAL / Redpanda</text>
+  <text x="167" y="189" text-anchor="middle" font-size="9.8" fill="#444">NonBlockingProducer · fsync · rotate</text>
+
+  <rect x="314" y="152" width="206" height="54" rx="10" class="rose"/>
+  <text x="417" y="173" text-anchor="middle" font-size="11" font-weight="700">Economics Consumer</text>
+  <text x="417" y="189" text-anchor="middle" font-size="9.8" fill="#444">Incremental offsets · p95 TTFT/ITL</text>
+
+  <rect x="64" y="88" width="206" height="44" rx="10" class="op"/>
+  <text x="167" y="107" text-anchor="middle" font-size="11" font-weight="700">Prometheus (:9090)</text>
+  <text x="167" y="122" text-anchor="middle" font-size="9.8" fill="#444">5s scrape · 6 SLO alert rules</text>
+
+  <rect x="314" y="88" width="206" height="44" rx="10" class="lin"/>
+  <text x="417" y="107" text-anchor="middle" font-size="11" font-weight="700">Grafana 11.2 (:3000)</text>
+  <text x="417" y="122" text-anchor="middle" font-size="9.8" fill="#444">8-panel dashboard · 3 unified alerts</text>
+
+  <line x1="270" y1="179" x2="312" y2="179" class="ln" marker-end="url(#arr)"/>
+  <line x1="417" y1="152" x2="210" y2="134" class="ln" marker-end="url(#arr)"/>
+  <line x1="270" y1="110" x2="312" y2="110" class="ln" marker-end="url(#arr)"/>
+  <line x1="292" y1="250" x2="292" y2="224" class="ln" marker-end="url(#arr)"/>
+</g>
+</svg>
