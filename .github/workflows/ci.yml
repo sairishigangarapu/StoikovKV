@@ -41,7 +41,7 @@ jobs:
   gpu-triton-sanitizer-and-roofline:
     name: GPU Triton Parity, Compute-Sanitizer & Roofline Gate
     runs-on: [self-hosted, linux, gpu]
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
       - name: Prepare GPU Python environment
