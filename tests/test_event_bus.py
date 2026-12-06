@@ -6,13 +6,11 @@ import time
 from pathlib import Path
 
 from stoikov_kv.event_bus import (
-    HardwareSnapshot,
     InferenceEconomicsConsumer,
     LocalWALBroker,
     NonBlockingEventProducer,
     RedpandaKafkaBroker,
     TOPIC_REQUESTS,
-    TOPIC_TELEMETRY,
     build_otel_cluster_snapshot,
     detect_power_state,
     export_prometheus_metrics,

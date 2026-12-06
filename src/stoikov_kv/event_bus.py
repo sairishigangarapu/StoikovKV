@@ -24,6 +24,7 @@ Hard separation between the **Data Plane** (microseconds/milliseconds) and the
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -32,9 +33,10 @@ import platform
 import queue
 import socket
 import subprocess
+import tempfile
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple, runtime_checkable
@@ -411,23 +413,62 @@ class EventBroker(Protocol):
 
 
 class LocalWALBroker:
-    """Lightweight zero-JVM partitioned append-only log with Kafka semantics."""
+    """Lightweight zero-JVM partitioned append-only log with Kafka semantics,
+    automatic segment rotation + retention GC, and process-safe fcntl consumer offset locking.
+    """
 
-    def __init__(self, root_dir: str | Path, num_partitions: int = 4) -> None:
+    def __init__(
+        self,
+        root_dir: str | Path,
+        num_partitions: int = 4,
+        max_segment_bytes: int = 16 * 1024 * 1024,
+        max_segments_per_partition: int = 8,
+    ) -> None:
         self.root_dir = Path(root_dir)
         self.num_partitions = max(1, int(num_partitions))
+        self.max_segment_bytes = max(512, int(max_segment_bytes))
+        self.max_segments_per_partition = max(1, int(max_segments_per_partition))
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self._locks: Dict[Tuple[str, int], threading.Lock] = {}
         self._meta_lock = threading.Lock()
         self._offsets: Dict[Tuple[str, int], int] = {}
         self._consumer_offsets_path = self.root_dir / "_consumer_offsets.json"
+        self._consumer_offsets_lock_path = self.root_dir / "_consumer_offsets.lock"
         self._scan_existing_offsets()
 
-    def _partition_path(self, topic: str, partition: int) -> Path:
+    def _topic_dir(self, topic: str) -> Path:
         safe_topic = topic.replace("/", "_").replace("..", "_")
         tdir = self.root_dir / safe_topic
         tdir.mkdir(parents=True, exist_ok=True)
-        return tdir / f"partition-{partition}.wal.jsonl"
+        return tdir
+
+    def _partition_path(self, topic: str, partition: int) -> Path:
+        return self._topic_dir(topic) / f"partition-{partition}.wal.jsonl"
+
+    def _rotated_segments(self, topic: str, partition: int) -> List[Path]:
+        tdir = self._topic_dir(topic)
+        return sorted(tdir.glob(f"partition-{partition}.seg-*.wal.jsonl"))
+
+    def _maybe_rotate_segment(self, topic: str, partition: int, pfile: Path) -> None:
+        if not pfile.exists() or pfile.stat().st_size < self.max_segment_bytes:
+            return
+        segs = self._rotated_segments(topic, partition)
+        next_seq = 1
+        if segs:
+            try:
+                next_seq = int(segs[-1].name.split(".seg-")[1].split(".")[0]) + 1
+            except (IndexError, ValueError):
+                next_seq = len(segs) + 1
+        archived = self._topic_dir(topic) / f"partition-{partition}.seg-{next_seq:06d}.wal.jsonl"
+        os.replace(pfile, archived)
+        # Retention GC: keep only the newest max_segments_per_partition rotated segments
+        segs = self._rotated_segments(topic, partition)
+        while len(segs) > self.max_segments_per_partition:
+            oldest = segs.pop(0)
+            try:
+                oldest.unlink()
+            except OSError:
+                pass
 
     def _get_lock(self, topic: str, partition: int) -> threading.Lock:
         key = (topic, partition)
@@ -444,17 +485,30 @@ class LocalWALBroker:
         for tdir in self.root_dir.iterdir():
             if not tdir.is_dir() or tdir.name.startswith("_"):
                 continue
-            for pfile in tdir.glob("partition-*.wal.jsonl"):
+            part_files: Dict[int, List[Path]] = defaultdict(list)
+            for pfile in sorted(tdir.glob("partition-*.wal.jsonl")):
                 try:
-                    pid = int(pfile.stem.split("-")[1].split(".")[0])
+                    pid = int(pfile.name.split("-")[1].split(".")[0])
                 except (IndexError, ValueError):
                     continue
+                part_files[pid].append(pfile)
+            for pid, files in part_files.items():
+                max_off = -1
                 count = 0
-                with pfile.open("r", encoding="utf-8") as fh:
-                    for line in fh:
-                        if line.strip():
+                for pfile in files:
+                    with pfile.open("r", encoding="utf-8") as fh:
+                        for line in fh:
+                            s = line.strip()
+                            if not s:
+                                continue
                             count += 1
-                self._offsets[(tdir.name, pid)] = count
+                            try:
+                                off = int(json.loads(s).get("offset", -1))
+                                if off > max_off:
+                                    max_off = off
+                            except Exception:
+                                pass
+                self._offsets[(tdir.name, pid)] = max(count, max_off + 1)
 
     def partition_for_key(self, partition_key: str) -> int:
         digest = hashlib.blake2b(partition_key.encode("utf-8"), digest_size=8).digest()
@@ -472,6 +526,7 @@ class LocalWALBroker:
             lock = self._get_lock(topic, part)
             pfile = self._partition_path(topic, part)
             with lock:
+                self._maybe_rotate_segment(topic, part, pfile)
                 next_offset = self._offsets.get((topic, part), 0)
                 lines: List[str] = []
                 for ev in batch:
@@ -492,34 +547,61 @@ class LocalWALBroker:
     ) -> Iterator[InferenceEvent]:
         partitions = [partition] if partition is not None else list(range(self.num_partitions))
         for part in partitions:
-            pfile = self._partition_path(topic, part)
-            if not pfile.exists():
-                continue
-            with pfile.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = InferenceEvent.from_json_line(line)
-                    except Exception:
-                        continue
-                    if ev.offset >= from_offset:
-                        yield ev
+            files = self._rotated_segments(topic, part)
+            active = self._partition_path(topic, part)
+            if active.exists():
+                files.append(active)
+            for pfile in files:
+                with pfile.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = InferenceEvent.from_json_line(line)
+                        except Exception:
+                            continue
+                        if ev.offset >= from_offset:
+                            yield ev
 
     def commit_offset(self, group_id: str, topic: str, partition: int, offset: int) -> None:
+        """Process-safe consumer-group offset commit using fcntl.flock + atomic os.replace."""
         with self._meta_lock:
-            state: Dict[str, Any] = {}
-            if self._consumer_offsets_path.exists():
-                state = json.loads(self._consumer_offsets_path.read_text(encoding="utf-8"))
-            state.setdefault(group_id, {})[f"{topic}:{partition}"] = int(offset)
-            self._consumer_offsets_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            with self._consumer_offsets_lock_path.open("a+", encoding="utf-8") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    state: Dict[str, Any] = {}
+                    if self._consumer_offsets_path.exists():
+                        state = json.loads(self._consumer_offsets_path.read_text(encoding="utf-8"))
+                    state.setdefault(group_id, {})[f"{topic}:{partition}"] = int(offset)
+                    fd, tmp_name = tempfile.mkstemp(dir=str(self.root_dir), prefix=".offsets_", suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as tfh:
+                            tfh.write(json.dumps(state, indent=2))
+                            tfh.flush()
+                            os.fsync(tfh.fileno())
+                        os.replace(tmp_name, self._consumer_offsets_path)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
     def get_committed_offset(self, group_id: str, topic: str, partition: int) -> int:
         if not self._consumer_offsets_path.exists():
             return 0
-        state = json.loads(self._consumer_offsets_path.read_text(encoding="utf-8"))
-        return int(state.get(group_id, {}).get(f"{topic}:{partition}", 0))
+        with self._consumer_offsets_lock_path.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_SH)
+            try:
+                if not self._consumer_offsets_path.exists():
+                    return 0
+                state = json.loads(self._consumer_offsets_path.read_text(encoding="utf-8"))
+                return int(state.get(group_id, {}).get(f"{topic}:{partition}", 0))
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -855,6 +937,137 @@ class InferenceEconomicsConsumer:
         return reports
 
 
+class IncrementalWindowSLOConsumer:
+    """Flink-style incremental rolling-window SLO consumer.
+
+    Maintains per-partition read cursors (`O(delta)` per poll instead of full WAL replay),
+    bounded sliding windows (`deque(maxlen=window_size)`) per `(engine, model_id, power_state)`,
+    event-time watermarks, and out-of-order late-event accounting.
+    """
+
+    def __init__(
+        self,
+        broker: EventBroker,
+        topic: str = TOPIC_REQUESTS,
+        window_size: int = 2048,
+        max_out_of_order_s: float = 30.0,
+        ttft_slo_ms: float = 500.0,
+        itl_slo_ms: float = 50.0,
+        gpu_hourly_rates_usd: Optional[Dict[str, float]] = None,
+    ) -> None:
+        self.broker = broker
+        self.topic = topic
+        self.window_size = max(16, int(window_size))
+        self.max_out_of_order_s = max(0.0, float(max_out_of_order_s))
+        self.ttft_slo_ms = float(ttft_slo_ms)
+        self.itl_slo_ms = float(itl_slo_ms)
+        self.gpu_hourly_rates_usd = dict(gpu_hourly_rates_usd or DEFAULT_GPU_HOURLY_RATES_USD)
+
+        self._cursors: Dict[int, int] = {}
+        self._windows: Dict[Tuple[str, str, str], deque] = {}
+        self.watermark_ts: float = 0.0
+        self.late_events_dropped: int = 0
+        self.total_ingested: int = 0
+
+    def poll_delta(self) -> int:
+        """Consumes ONLY newly appended events beyond each partition's cursor (`O(delta)`)."""
+        num_parts = int(getattr(self.broker, "num_partitions", 4))
+        added = 0
+        for part in range(num_parts):
+            cur = self._cursors.get(part, 0)
+            for ev in self.broker.consume(self.topic, partition=part, from_offset=cur):
+                if ev.offset >= cur:
+                    cur = ev.offset + 1
+                if self.watermark_ts > 0.0 and ev.timestamp < (self.watermark_ts - self.max_out_of_order_s):
+                    self.late_events_dropped += 1
+                    continue
+                if ev.timestamp > self.watermark_ts:
+                    self.watermark_ts = ev.timestamp
+                pstate = str(ev.hardware.get("power_state", "UNKNOWN"))
+                key = (ev.engine, ev.model_id, pstate)
+                win = self._windows.get(key)
+                if win is None:
+                    win = deque(maxlen=self.window_size)
+                    self._windows[key] = win
+                win.append(ev)
+                added += 1
+                self.total_ingested += 1
+            self._cursors[part] = cur
+        return added
+
+    def summarize(self) -> List[EngineSLOReport]:
+        self.poll_delta()
+        reports: List[EngineSLOReport] = []
+        for (engine, model_id, pstate), win in sorted(self._windows.items()):
+            events = list(win)
+            if not events:
+                continue
+            ttfts: List[float] = []
+            itls: List[float] = []
+            kv_savings: List[float] = []
+            slo_ok = 0
+            total_out_tokens = 0
+            start_ts: List[float] = []
+            end_ts: List[float] = []
+            wall_sum = 0.0
+            device_name = str(events[0].hardware.get("device_name", "unknown"))
+
+            for ev in events:
+                p = ev.payload
+                ttft = float(p.get("ttft_ms", 0.0))
+                ttfts.append(ttft)
+                req_itls = p.get("itl_ms_list")
+                if isinstance(req_itls, list) and req_itls:
+                    req_itls_f = [float(x) for x in req_itls]
+                    itls.extend(req_itls_f)
+                    req_p95_itl = _percentile(req_itls_f, 95.0)
+                else:
+                    mean_itl = float(p.get("mean_itl_ms", 0.0))
+                    if mean_itl > 0.0:
+                        itls.append(mean_itl)
+                    req_p95_itl = mean_itl
+                if ttft <= self.ttft_slo_ms and req_p95_itl <= self.itl_slo_ms:
+                    slo_ok += 1
+                if "kv_savings_pct" in p and p["kv_savings_pct"] is not None:
+                    kv_savings.append(float(p["kv_savings_pct"]))
+                total_out_tokens += int(p.get("output_tokens", 0))
+                wall_sum += float(p.get("wall_s", 0.0))
+                if "start_ts" in p and "end_ts" in p:
+                    start_ts.append(float(p["start_ts"]))
+                    end_ts.append(float(p["end_ts"]))
+
+            total_wall_s = (max(end_ts) - min(start_ts)) if (start_ts and end_ts and max(end_ts) > min(start_ts)) else max(wall_sum, 1e-6)
+            agg_tok_s = total_out_tokens / max(total_wall_s, 1e-6)
+            costs = {
+                tier: round((rate / 3600.0) / max(agg_tok_s, 1e-6) * 1_000_000.0, 4)
+                for tier, rate in self.gpu_hourly_rates_usd.items()
+            }
+            reports.append(
+                EngineSLOReport(
+                    engine=engine,
+                    model_id=model_id,
+                    power_state=pstate,
+                    device_name=device_name,
+                    num_requests=len(events),
+                    total_output_tokens=total_out_tokens,
+                    total_wall_s=round(total_wall_s, 4),
+                    aggregate_output_tok_s=round(agg_tok_s, 2),
+                    ttft_p50_ms=round(_percentile(ttfts, 50.0), 2),
+                    ttft_p95_ms=round(_percentile(ttfts, 95.0), 2),
+                    ttft_p99_ms=round(_percentile(ttfts, 99.0), 2),
+                    itl_p50_ms=round(_percentile(itls, 50.0), 2),
+                    itl_p95_ms=round(_percentile(itls, 95.0), 2),
+                    itl_p99_ms=round(_percentile(itls, 99.0), 2),
+                    slo_ttft_ms=self.ttft_slo_ms,
+                    slo_itl_ms=self.itl_slo_ms,
+                    goodput_pct=round(100.0 * slo_ok / max(len(events), 1), 2),
+                    mean_kv_savings_pct=round(sum(kv_savings) / len(kv_savings), 2) if kv_savings else 0.0,
+                    cost_per_1m_out_tokens_usd=costs,
+                )
+            )
+        return reports
+
+
 # ---------------------------------------------------------------------------
 # OpenTelemetry Multi-Node Snapshot & Prometheus Exporter
 # ---------------------------------------------------------------------------
@@ -1005,31 +1218,66 @@ def build_otel_cluster_snapshot(
 
 
 def export_prometheus_metrics(snapshot: Dict[str, Any]) -> str:
-    """Render an OpenTelemetry cluster snapshot in Prometheus / OpenMetrics text format."""
-    lines: List[str] = [
-        "# HELP stoikov_gpu_vram_used_megabytes GPU VRAM currently allocated in MiB",
-        "# TYPE stoikov_gpu_vram_used_megabytes gauge",
+    """Render an OpenTelemetry cluster snapshot in strict Prometheus / OpenMetrics text format."""
+    gpu_specs = [
+        ("stoikov_gpu_vram_used_megabytes", "GPU VRAM currently allocated in MiB", "vram_used_mb"),
+        ("stoikov_gpu_vram_total_megabytes", "Total GPU VRAM capacity in MiB", "vram_total_mb"),
+        ("stoikov_gpu_utilization_percent", "GPU compute utilization percentage", "utilization_pct"),
+        ("stoikov_gpu_power_watts", "GPU power draw in watts", "power_draw_w"),
     ]
-    for node in snapshot.get("nodes", []):
-        nid = node["node_id"]
-        pstate = node["power_state"]
-        for g in node.get("gpus", []):
-            lbl = f'node="{nid}",gpu="{g["index"]}",name="{g["name"]}",backend="{g["backend"]}",power_state="{pstate}"'
-            lines.append(f'stoikov_gpu_vram_used_megabytes{{{lbl}}} {g["vram_used_mb"]}')
-            lines.append(f'stoikov_gpu_vram_total_megabytes{{{lbl}}} {g["vram_total_mb"]}')
-            lines.append(f'stoikov_gpu_utilization_percent{{{lbl}}} {g.get("utilization_pct", 0.0)}')
-            if g.get("power_draw_w") is not None:
-                lines.append(f'stoikov_gpu_power_watts{{{lbl}}} {g["power_draw_w"]}')
+    slo_specs = [
+        ("stoikov_inference_ttft_p95_ms", "95th percentile TTFT in milliseconds", "ttft_p95_ms"),
+        ("stoikov_inference_itl_p95_ms", "95th percentile ITL in milliseconds", "itl_p95_ms"),
+        ("stoikov_inference_output_tokens_per_sec", "Aggregate output decode throughput in tokens/sec", "aggregate_output_tok_s"),
+        ("stoikov_inference_kv_savings_percent", "Mean KV-cache memory savings percentage", "mean_kv_savings_pct"),
+        ("stoikov_inference_goodput_percent", "SLO-compliant request goodput percentage", "goodput_pct"),
+    ]
 
-    lines.append("# HELP stoikov_inference_ttft_p95_ms 95th percentile TTFT in milliseconds")
-    lines.append("# TYPE stoikov_inference_ttft_p95_ms gauge")
-    for r in snapshot.get("slo_reports", []):
-        lbl = f'engine="{r["engine"]}",model="{r["model_id"]}",power_state="{r["power_state"]}"'
-        lines.append(f'stoikov_inference_ttft_p95_ms{{{lbl}}} {r["ttft_p95_ms"]}')
-        lines.append(f'stoikov_inference_itl_p95_ms{{{lbl}}} {r["itl_p95_ms"]}')
-        lines.append(f'stoikov_inference_output_tokens_per_sec{{{lbl}}} {r["aggregate_output_tok_s"]}')
-        lines.append(f'stoikov_inference_kv_savings_percent{{{lbl}}} {r["mean_kv_savings_pct"]}')
-        lines.append(f'stoikov_inference_goodput_percent{{{lbl}}} {r["goodput_pct"]}')
+    lines: List[str] = []
+    gpu_rows = [
+        (node["node_id"], node["power_state"], g)
+        for node in snapshot.get("nodes", [])
+        for g in node.get("gpus", [])
+    ]
+    for m_name, m_help, m_key in gpu_specs:
+        samples = []
+        for nid, pstate, g in gpu_rows:
+            val = g.get(m_key)
+            if val is None:
+                continue
+            lbl = f'node="{nid}",gpu="{g["index"]}",name="{g["name"]}",backend="{g["backend"]}",power_state="{pstate}"'
+            samples.append(f"{m_name}{{{lbl}}} {val}")
+        if samples:
+            lines.append(f"# HELP {m_name} {m_help}")
+            lines.append(f"# TYPE {m_name} gauge")
+            lines.extend(samples)
+
+    slo_rows = snapshot.get("slo_reports", [])
+    for m_name, m_help, m_key in slo_specs:
+        samples = []
+        for r in slo_rows:
+            val = r.get(m_key)
+            if val is None:
+                continue
+            lbl = f'engine="{r["engine"]}",model="{r["model_id"]}",power_state="{r["power_state"]}"'
+            samples.append(f"{m_name}{{{lbl}}} {val}")
+        if samples:
+            lines.append(f"# HELP {m_name} {m_help}")
+            lines.append(f"# TYPE {m_name} gauge")
+            lines.extend(samples)
+
+    # Producer backpressure telemetry (Kafka/Flink-style operational metrics)
+    broker_info = snapshot.get("broker") or {}
+    pstats = broker_info.get("producer_stats") or {}
+    if pstats:
+        mode = str(broker_info.get("mode", "local_wal"))
+        lines.append("# HELP stoikov_event_bus_producer_dropped_total Events dropped by non-blocking producer under backpressure")
+        lines.append("# TYPE stoikov_event_bus_producer_dropped_total counter")
+        lines.append(f'stoikov_event_bus_producer_dropped_total{{mode="{mode}"}} {int(pstats.get("dropped", 0))}')
+        lines.append("# HELP stoikov_event_bus_producer_queue_depth Current queued events awaiting background WAL flush")
+        lines.append("# TYPE stoikov_event_bus_producer_queue_depth gauge")
+        lines.append(f'stoikov_event_bus_producer_queue_depth{{mode="{mode}"}} {int(pstats.get("queue_depth", 0))}')
+
     return "\n".join(lines) + "\n"
 
 

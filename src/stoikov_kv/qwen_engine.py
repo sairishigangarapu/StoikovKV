@@ -220,6 +220,7 @@ def triton_slab_kv_write_and_gqa_decode(
             num_warps=4,
         )
         block_g = max(16, 1 << (G - 1).bit_length())  # Triton tl.dot requires M >= 16
+        block_t = 32 if block_d >= 256 else 64  # Keep SRAM <= 64 KB on Ada/Ampere (99 KB limit)
         _triton_ragged_gqa_flash_decode_kernel[(B, H_kv)](
             q,
             k_slab_layer,
@@ -238,7 +239,7 @@ def triton_slab_kv_write_and_gqa_decode(
             int(window_size),
             G_SIZE=G,
             BLOCK_G=block_g,
-            BLOCK_T=64,
+            BLOCK_T=block_t,
             HEAD_DIM=D,
             BLOCK_D=block_d,
             HAS_SOFTCAP=has_softcap,

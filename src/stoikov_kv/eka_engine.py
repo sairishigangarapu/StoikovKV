@@ -16,7 +16,6 @@ import json
 import math
 import os
 import struct
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -510,11 +509,11 @@ class Eka1HybridState:
         num_mla: int = 6,
         bsz: int = 1,
         max_seq_len: int = 8192,
-        device: torch.device = torch.device("cuda"),
+        device: Optional[torch.device] = None,
         dtype: torch.dtype = torch.float16,
         stoikov_cache: Optional[StoikovKVCache] = None,
     ):
-        self.device = device
+        self.device = device if device is not None else torch.device("cuda")
         self.dtype = dtype
         self.bsz = bsz
         self.max_seq_len = max_seq_len
@@ -597,9 +596,9 @@ class Eka1HybridForCausalLM(nn.Module):
 
     PATTERN = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"
 
-    def __init__(self, device: torch.device = torch.device("cuda")):
+    def __init__(self, device: Optional[torch.device] = None):
         super().__init__()
-        self.device = device
+        self.device = device if device is not None else torch.device("cuda")
         self.hidden_size = 2688
         self.vocab_size = 256000
         self.num_mla_layers = 6
