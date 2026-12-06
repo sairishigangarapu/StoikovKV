@@ -1,8 +1,8 @@
 # One-command multi-node StoikovKV cluster stack:
-#   - 2x StoikovKV GPU workers sharing a cold HiKVP volume
+#   - 2x StoikovKV worker containers sharing a cold HiKVP volume
 #   - Redpanda (Kafka-compatible event bus on :9092)
-#   - Prometheus scraping /api/v1/otel/metrics
-#   - Grafana with pre-wired StoikovKV Inference Economics & GPU dashboard
+#   - Prometheus scraping /api/v1/otel/metrics on both workers (every 5s)
+#   - Grafana (http://localhost:3000) with auto-provisioned Prometheus + StoikovKV dashboard
 services:
   redpanda:
     image: docker.redpanda.com/redpandadata/redpanda:v24.2.4
@@ -20,6 +20,7 @@ services:
   stoikov-worker-1:
     build: .
     environment:
+      HOST: "0.0.0.0"
       STOIKOV_NODE_ID: "gpu-worker-1"
       STOIKOV_HIKVP_COLD_DIR: "/shared/hikvp_cold"
       KAFKA_BOOTSTRAP_SERVERS: "redpanda:9092"
@@ -33,6 +34,7 @@ services:
   stoikov-worker-2:
     build: .
     environment:
+      HOST: "0.0.0.0"
       STOIKOV_NODE_ID: "gpu-worker-2"
       STOIKOV_HIKVP_COLD_DIR: "/shared/hikvp_cold"
       KAFKA_BOOTSTRAP_SERVERS: "redpanda:9092"
@@ -58,7 +60,11 @@ services:
     environment:
       GF_SECURITY_ADMIN_USER: "admin"
       GF_SECURITY_ADMIN_PASSWORD: "stoikov-dev-change-me"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
     volumes:
+      - ./deploy/grafana-datasources.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./deploy/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/stoikov.yml:ro
       - ./deploy/grafana-dashboard.json:/var/lib/grafana/dashboards/stoikov-kv.json:ro
     ports:
       - "3000:3000"
