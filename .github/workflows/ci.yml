@@ -44,20 +44,33 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
-      - name: Full CUDA & Triton Parity + Canary Guard Suite
+      - name: Prepare GPU Python environment
         run: |
-          PYTHONPATH=src CUDA_LAUNCH_BLOCKING=1 pytest \
+          if [ -n "${STOIKOV_VENV:-}" ] && [ -x "${STOIKOV_VENV}/bin/python" ]; then
+            echo "PY=${STOIKOV_VENV}/bin/python" >> "$GITHUB_ENV"
+          else
+            if [ ! -x ".venv/bin/python" ]; then
+              python3 -m venv .venv
+            fi
+            .venv/bin/python -m pip install --upgrade pip
+            .venv/bin/python -m pip install -e ".[server,dev,gpu]"
+            echo "PY=${PWD}/.venv/bin/python" >> "$GITHUB_ENV"
+          fi
+      - name: Full CUDA & Triton Parity + Canary Guard + Live NVML Suite
+        run: |
+          PYTHONPATH=src:. CUDA_LAUNCH_BLOCKING=1 "$PY" -m pytest \
             tests/test_fused_sdpa_and_cuda_graph.py \
-            tests/test_industry_verification.py -v
+            tests/test_industry_verification.py \
+            tests/test_grafana_prometheus_otel.py -v
       - name: NVIDIA compute-sanitizer (memcheck + racecheck)
         run: |
           if command -v compute-sanitizer >/dev/null 2>&1; then
-            compute-sanitizer --tool memcheck --error-exitcode 1 \
-              pytest tests/test_fused_sdpa_and_cuda_graph.py -v
-            compute-sanitizer --tool racecheck --error-exitcode 1 \
-              pytest tests/test_fused_sdpa_and_cuda_graph.py -k "triton_fused_lexico_sdpa" -v
+            PYTHONPATH=src:. compute-sanitizer --tool memcheck --error-exitcode 1 \
+              "$PY" -m pytest tests/test_fused_sdpa_and_cuda_graph.py -v
+            PYTHONPATH=src:. compute-sanitizer --tool racecheck --error-exitcode 1 \
+              "$PY" -m pytest tests/test_fused_sdpa_and_cuda_graph.py -k "triton_fused_lexico_sdpa" -v
           else
             echo "compute-sanitizer not installed on runner; canary-guard HBM checks enforced above."
           fi
       - name: Roofline Performance Regression Gate
-        run: PYTHONPATH=src python loops/perf_tuning_loop.py
+        run: PYTHONPATH=src:. "$PY" loops/perf_tuning_loop.py
