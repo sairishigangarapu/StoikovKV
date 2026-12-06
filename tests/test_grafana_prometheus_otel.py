@@ -112,30 +112,43 @@ def test_official_prometheus_parser_and_numpy_quantile_parity(tmp_path: Path):
 
 
 def test_official_pynvml_hardware_telemetry_ground_truth():
-    """Cross-verifies HardwareProbe GPU telemetry directly against official NVIDIA NVML (`pynvml`)."""
+    """Cross-verifies HardwareProbe single- and multi-GPU telemetry against official NVIDIA NVML (`pynvml`)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA GPU required for live NVML verification")
     import pynvml
 
     pynvml.nvmlInit()
     try:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        nvml_name = pynvml.nvmlDeviceGetName(handle)
-        if isinstance(nvml_name, bytes):
-            nvml_name = nvml_name.decode("utf-8")
-        nvml_mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
-        nvml_total_mb = nvml_mem.total / (1024.0 ** 2)
-        nvml_temp_c = float(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU))
-        nvml_power_w = float(pynvml.nvmlDeviceGetPowerUsage(handle)) / 1000.0
+        gpu_count = int(pynvml.nvmlDeviceGetCount())
+        nvml_total_mb = 0.0
+        nvml_total_power_w = 0.0
+        per_gpu_expected = []
+        for idx in range(gpu_count):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+            name = pynvml.nvmlDeviceGetName(handle)
+            if isinstance(name, bytes):
+                name = name.decode("utf-8")
+            mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            vram_mb = mem.total / (1024.0 ** 2)
+            temp_c = float(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU))
+            power_w = float(pynvml.nvmlDeviceGetPowerUsage(handle)) / 1000.0
+            nvml_total_mb += vram_mb
+            nvml_total_power_w += power_w
+            per_gpu_expected.append((name, vram_mb, temp_c, power_w))
 
         snap = HardwareProbe(refresh_interval_s=0.0).snapshot()
         assert snap.backend == "cuda"
-        assert snap.device_name == nvml_name, f"GPU name mismatch: {snap.device_name!r} vs NVML {nvml_name!r}"
-        assert abs(snap.vram_total_mb - nvml_total_mb) < 2.0, (
-            f"VRAM total mismatch: {snap.vram_total_mb} vs NVML {nvml_total_mb}"
+        assert snap.device_name == per_gpu_expected[0][0], (
+            f"GPU name mismatch: {snap.device_name!r} vs NVML {per_gpu_expected[0][0]!r}"
         )
-        assert len(snap.gpus) >= 1
-        assert abs(float(snap.gpus[0]["temperature_c"]) - nvml_temp_c) <= 5.0
-        assert abs(float(snap.power_draw_w) - nvml_power_w) <= 15.0
+        assert abs(snap.vram_total_mb - nvml_total_mb) < 2.0 * gpu_count, (
+            f"Aggregate VRAM total mismatch: {snap.vram_total_mb} vs NVML {nvml_total_mb}"
+        )
+        assert len(snap.gpus) == gpu_count
+        for idx, (exp_name, exp_vram_mb, exp_temp_c, _) in enumerate(per_gpu_expected):
+            assert snap.gpus[idx]["name"] == exp_name
+            assert abs(float(snap.gpus[idx]["vram_total_mb"]) - exp_vram_mb) < 2.0
+            assert abs(float(snap.gpus[idx]["temperature_c"]) - exp_temp_c) <= 5.0
+        assert abs(float(snap.power_draw_w) - nvml_total_power_w) <= 15.0 * gpu_count
     finally:
         pynvml.nvmlShutdown()
