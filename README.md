@@ -8,6 +8,8 @@
 > - **[`docs/benchmarks/01_BENCHMARK_NUMBERS.md`](./docs/benchmarks/01_BENCHMARK_NUMBERS.md)** — Complete unspoofed measured numbers across all verbose suites: multi-arch fused Triton kernels (`16.09x` 3D KV materialize, `254.04x` batch-deferred probe, `26.2x` 16K decode), `ElasticLexicoCodec` (`1-step` + `speculative_encode`), `HiKVP`/`AtlasKV` (`MeMo` bidirectional KG2KV, flat `258 KiB` LRU across `2K→32K`), 100% GPU `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4: **`83.04%` 4K KV saved (`5.90×`)**, **`100%` NIAH** vs `0%` H2O/Lexico), and 48-pass looped `Inkling-2-Mini` (**`2.40×–3.30×` faster code gen**, **`77.6%` 2K KV saved**).
 > - **[`docs/benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md`](./docs/benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md)** — Detailed theory guide explaining **what each test means**, **how each result was produced**, and **how to interpret the metrics**.
 
+![StoikovKV v0.3.2 Architecture](./docs/stoikov_architecture.svg)
+
 ---
 
 ## Repository Layout
@@ -88,11 +90,23 @@
 
 ## Engineering Status & Validation Summary
 
-- **Complete Unit, 13-Preset Hardware Matrix & Red-Team Security Test Coverage:** All **55 automated tests** (`pytest tests/`) pass, covering calibration, 3D fused Triton KV materialization, 90%+ laptop-to-datacenter hardware adaptation (`x86 AVX2/AVX-512`, `ARM64 NEON`, `Apple MPS`, `Turing`, `Ada`, `Ampere`, `Hopper`, `Blackwell sm_100/sm_120`, `ROCm MI300X`, `Intel XPU`), `speculative_encode`, quantitative microstructure control (`Avellaneda–Stoikov`, `Hawkes`, `GLFT/Almgren–Chriss`, `VPIN`), lazy-on-read telemetry, lossless speculative rollback, `HiKVP`/`AtlasKV` (`MeMo` bidirectional KG2KV), and defense-in-depth RCE/GPU-OOB/ASGI security hardening (`_security.py`).
-- **Physical == Logical KV Memory & Zero-Cat Shared-Storage Slabs:** `StoikovKVCache` binds historical `ck/cv` and the 64-token decode slab into unified storage with lazy-on-read telemetry (`0.00 ms` hot-path monitoring) and `O(1)` in-slab speculative rollback.
-- **100% GPU `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4) & 48-Pass Looped `Inkling-2-Mini` Validation (8 GB RTX 4060):**
+- **Industry Verification & Multi-Hardware CI (`v0.3.2`):** **`61/61` automated tests PASS** (`bash loops/ci_verify_all.sh`), **`6/6` (`100.0%`) semantic mutation kill score**, Hypothesis property-based fuzzing, **`8/8` zero-trust security hardening invariants**, **`0`-error `ruff` static lint**, **`57/57` docs & LaTeX gate**, and official external-library telemetry verification (CNCF `prometheus_client` + NVIDIA `pynvml` + `numpy`).
+- **Physical == Logical KV Memory & Zero-Cat Shared-Storage Slabs:** `StoikovKVCache` binds historical `ck/cv` and the 64-token decode slab into unified storage with lazy-on-read telemetry (`0.00 ms` hot-path monitoring), `O(1)` in-slab speculative rollback, and **Adaptive HiKVP Watermark Auto-Spill (`hikvp_mode="auto"`)** (zero PCIe overhead below `16K` / `80%` VRAM).
+- **Real Model Validation (8 GB RTX 4060 Laptop `sm_89`):**
   - `Qwen2.5-7B-Instruct` (NF4, 100% CUDA): **`83.04%` 4K physical KV savings (`5.90×` smaller: `38.58 MB` vs `227.50 MB`)** and **`4/4` (`100.0%`) unseen 4-depth vault NIAH** (vs `0/4` `0.0%` for standalone H2O and Lexico); `79.0%` savings at `3K` (`18.60 tok/s` battery / `36.85 tok/s` AC, `93.2%–95.4%` of FP16) with `3/3` NIAH and `Turn2Hit=True`.
+  - `EKA-1 52L` (Hybrid Mamba-2 + LatentMoE + 6× MLA, `49 GiB` checkpoint): Zero-OOM streaming in **`2.97 GiB` resident VRAM**, **`83.5%` 4K KV saved**, **`4/4` NIAH** (vs `2/4` H2O), and **`4.02×` fused Triton MLA decode speedup at 16K**.
   - `Inkling-2-Mini` (`48`-pass Looped GQA, `384` KV heads/token): **`2.40×–3.30×` faster wall-clock code generation** (`92.41 tok/s` @ `13.9W` battery, `180.99 tok/s` CLI / `240.36 tok/s` Next.js+FastAPI @ AC TDP, `100.0%` target acceptance) and **`395.81 MB → 88.82 MB` (`77.6%` 2K KV savings)** at `0.9837` logit cosine similarity.
+
+### Cross-Hardware Commercial GPU & Cluster Verification (`v0.3.2`)
+
+| Metric / Gate | RTX 4060 Laptop (`sm_89`) | Colab Pro `NVIDIA L4` (`sm_89`, 24 GB) | Kaggle `2× Tesla T4` (`sm_75`, 30 GB) |
+| :--- | :---: | :---: | :---: |
+| **Full Test Suite + Mutation Gate** | **`61/61` PASS · `6/6` (100%)** | **`61/61` PASS · `6/6` (100%)** | **`61/61` PASS · `6/6` (100%)** |
+| **NVIDIA `compute-sanitizer` (`memcheck`)** | Canary-guarded | `14/14` PASS | **`14/14` PASS · `0 errors`** |
+| **Triton Fused Materialize (2K)** | `1.2288 ms` | **`0.4738 ms` (`2.59×` faster)** | `1.1815 ms` |
+| **Triton Write Probe (64 tok)** | `0.0738 ms` | `0.0681 ms` (`68 µs`) | **`0.0583 ms` (`58 µs`)** |
+| **Speculative Encode Latency (Cosine)** | `5.176 ms` (`0.8241`) | **`4.028 ms`** (`0.8224`, `1.28×`) | `6.338 ms` (`0.8240`) |
+| **Live Multi-GPU / Cluster Verification** | 5-Container Docker Cluster (2× Workers + Redpanda + Prometheus 6 alerts + Grafana 11.2) | Live NVML (`1,518 / 23,034 MiB`, `28.98 W`) + sticky routing & VRAM shedding | Live Dual-GPU NVML (`30,720 MiB`) + **Bit-exact 2-GPU GPUDirect NCCL KV transfer** |
 
 ---
 
