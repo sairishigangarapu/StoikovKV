@@ -199,3 +199,81 @@ class KVTransportClient:
                 raise KeyError(f"KV packet not found on Prefill node: {request_id}")
             pkt = _recv_exact(conn, pkt_len)
         return decode_kv_packet(pkt, device=device)
+
+
+def detect_best_transport_backend() -> str:
+    """
+    Auto-detects the fastest available cross-node KV transport backend:
+      - `nccl`: when `torch.distributed` is initialized with the NCCL GPU backend
+      - `ucx`: when `ucp` (UCX-Py / RDMA) is installed
+      - `tcp`: universal zero-pickle CRC32 TCP fallback
+    """
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized() and dist.get_backend() == "nccl":
+            return "nccl"
+    except Exception:
+        pass
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("ucp") is not None:
+            return "ucx"
+    except Exception:
+        pass
+    return "tcp"
+
+
+class NCCLKVTransportAdapter:
+    """
+    Zero-copy GPUDirect/NCCL transport adapter for Prefill -> Decode KV handoff.
+
+    When `torch.distributed` is initialized with NCCL, sends/receives raw compressed
+    KV tensors directly between GPU ranks (`dist.send` / `dist.recv`). When no
+    distributed group is active, raises a clear `RuntimeError` so callers can fall
+    back cleanly to `KVTransportServer` / `KVTransportClient` over TCP.
+    """
+
+    def __init__(self, backend: Optional[str] = None) -> None:
+        self.backend = backend or detect_best_transport_backend()
+
+    @staticmethod
+    def is_nccl_ready() -> bool:
+        try:
+            import torch.distributed as dist
+
+            return bool(dist.is_available() and dist.is_initialized() and dist.get_backend() == "nccl")
+        except Exception:
+            return False
+
+    def send_tensors(self, dst_rank: int, tensors: Dict[str, torch.Tensor]) -> int:
+        if not self.is_nccl_ready():
+            raise RuntimeError("NCCL process group is not initialized; use TCP KVTransportServer/Client.")
+        import torch.distributed as dist
+
+        total_bytes = 0
+        for name in sorted(tensors.keys()):
+            t = tensors[name].contiguous()
+            dist.send(t, dst=int(dst_rank))
+            total_bytes += int(t.numel() * t.element_size())
+        return total_bytes
+
+    def recv_tensors(
+        self,
+        src_rank: int,
+        specs: Dict[str, Tuple[Tuple[int, ...], torch.dtype]],
+        device: str | torch.device = "cuda",
+    ) -> Dict[str, torch.Tensor]:
+        if not self.is_nccl_ready():
+            raise RuntimeError("NCCL process group is not initialized; use TCP KVTransportServer/Client.")
+        import torch.distributed as dist
+
+        out: Dict[str, torch.Tensor] = {}
+        dev = torch.device(device)
+        for name in sorted(specs.keys()):
+            shape, dtype = specs[name]
+            buf = torch.empty(shape, dtype=dtype, device=dev)
+            dist.recv(buf, src=int(src_rank))
+            out[name] = buf
+        return out

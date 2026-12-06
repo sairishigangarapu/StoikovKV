@@ -1921,10 +1921,74 @@ class HiKVPStore:
         return store
 
 
+class SharedColdTierStore:
+    """
+    Cluster-shared cold KV prefix page store backed by a shared POSIX/NVMe-oF/Lustre directory.
+
+    Uses zero-pickle CRC32-verified binary frames (`encode_kv_packet` / `decode_kv_packet`)
+    and atomic rename writes (`secure_atomic_write_bytes`) so multiple GPU worker nodes can
+    safely publish and warm-load shared prefix pages without partial writes or pickle RCE.
+    """
+
+    def __init__(self, root_dir: Union[str, Path]) -> None:
+        self.root_dir = validate_safe_path(Path(root_dir).resolve(), reject_parent_traversal=True)
+        secure_makedirs(self.root_dir)
+
+    def _key_path(self, prefix_hash: str, layer_idx: int, head_idx: int) -> Path:
+        safe_hash = "".join(c for c in str(prefix_hash) if c.isalnum() or c in ("-", "_"))[:64]
+        if not safe_hash:
+            raise ValueError("prefix_hash must contain at least one alphanumeric character")
+        return self.root_dir / f"{safe_hash}_L{int(layer_idx)}_H{int(head_idx)}.skv"
+
+    def put_page(
+        self,
+        prefix_hash: str,
+        layer_idx: int,
+        head_idx: int,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        from .kv_transport import encode_kv_packet
+
+        tensors: Dict[str, torch.Tensor] = {"k": keys, "v": values}
+        if positions is not None:
+            tensors["pos"] = positions
+        payload = encode_kv_packet(
+            request_id=f"{prefix_hash}:L{layer_idx}:H{head_idx}",
+            tensors=tensors,
+            metadata=metadata,
+        )
+        target = self._key_path(prefix_hash, layer_idx, head_idx)
+        secure_atomic_write_bytes(target, payload)
+        return len(payload)
+
+    def get_page(
+        self,
+        prefix_hash: str,
+        layer_idx: int,
+        head_idx: int,
+        device: Union[str, torch.device] = "cpu",
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Dict[str, Any]]]:
+        from .kv_transport import decode_kv_packet
+
+        target = self._key_path(prefix_hash, layer_idx, head_idx)
+        if not target.is_file() or target.is_symlink():
+            return None
+        raw = target.read_bytes()
+        _, tensors, meta = decode_kv_packet(raw, device=device)
+        return tensors["k"], tensors["v"], tensors.get("pos"), meta
+
+    def list_keys(self) -> List[str]:
+        return sorted(p.stem for p in self.root_dir.glob("*.skv") if p.is_file() and not p.is_symlink())
+
+
 __all__ = [
     "HiKVPConfig",
     "HiKVPPage",
     "GPULRUPageCache",
     "HierarchicalKVHeadIndex",
     "HiKVPStore",
+    "SharedColdTierStore",
 ]

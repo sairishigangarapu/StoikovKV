@@ -68,6 +68,9 @@ def create_cache_factory():
             s_budget=cache_config.s_budget,
             policy_mode=eff_policy,
             enable_hmm_decay=cache_config.enable_hmm_decay,
+            hikvp_mode=cache_config.hikvp_mode,
+            hikvp_auto_seq_threshold=cache_config.hikvp_auto_seq_threshold,
+            hikvp_auto_vram_watermark=cache_config.hikvp_auto_vram_watermark,
         )
 
     return make_cache, model, tokenizer, artifacts

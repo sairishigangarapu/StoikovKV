@@ -412,6 +412,10 @@ class StoikovKVCache(DynamicCache):
         h2o_context_window: int = 0,
         cache_lexico_reconstructions: bool = False,
         hikvp_config: Optional[HiKVPConfig] = None,
+        hikvp_mode: str = "off",
+        hikvp_auto_seq_threshold: int = 16384,
+        hikvp_auto_vram_watermark: float = 0.80,
+        hikvp_auto_vram_probe: Optional[Callable[[], float]] = None,
         atlas_bank: Optional[Any] = None,
         use_speculative_encode: bool = False,
         speculative_residual_threshold: float = 0.45,
@@ -629,17 +633,29 @@ class StoikovKVCache(DynamicCache):
         }
 
         # Optional AtlasKV-inspired HiKVP hierarchical offloaded retrieval & persistent Atlas bank
-        self.hikvp_config: Optional[HiKVPConfig] = hikvp_config
+        mode_norm = str(hikvp_mode or "off").strip().lower()
+        if mode_norm not in ("off", "on", "auto"):
+            raise ValueError(f"Unsupported hikvp_mode={hikvp_mode!r}; expected 'off', 'on', or 'auto'.")
+        if hikvp_config is not None and mode_norm == "off":
+            mode_norm = "on"
+        self.hikvp_mode: str = mode_norm
+        self.hikvp_auto_seq_threshold: int = max(1, int(hikvp_auto_seq_threshold))
+        self.hikvp_auto_vram_watermark: float = max(0.05, min(0.99, float(hikvp_auto_vram_watermark)))
+        self._hikvp_auto_vram_probe: Optional[Callable[[], float]] = hikvp_auto_vram_probe
+        self._hikvp_trigger_reason: Optional[str] = "explicit_on" if mode_norm == "on" else None
+        self.hikvp_config: Optional[HiKVPConfig] = (
+            hikvp_config if hikvp_config is not None else (HiKVPConfig() if mode_norm == "on" else None)
+        )
         self.hikvp_store: Optional[HiKVPStore] = (
             HiKVPStore(
                 num_layers=self.num_layers,
                 num_kv_heads=self.num_kv_heads,
                 head_dim=self.head_dim,
                 head_roles=self.head_roles,
-                config=hikvp_config,
+                config=self.hikvp_config,
                 U_Q=self.U_Q,
             )
-            if hikvp_config is not None
+            if self.hikvp_mode == "on" and self.hikvp_config is not None
             else None
         )
         self.atlas_bank: Optional[Any] = atlas_bank
@@ -752,11 +768,63 @@ class StoikovKVCache(DynamicCache):
         self._query_hook_handles.clear()
         self._latest_pre_rope_q = [None for _ in range(self.num_layers)]
 
+    def _probe_vram_utilization(self) -> float:
+        """Returns current GPU VRAM utilization in [0.0, 1.0] (or custom test probe)."""
+        if self._hikvp_auto_vram_probe is not None:
+            return float(self._hikvp_auto_vram_probe())
+        if torch.cuda.is_available():
+            try:
+                free_b, total_b = torch.cuda.mem_get_info()
+                if total_b > 0:
+                    return float(total_b - free_b) / float(total_b)
+            except Exception:
+                return 0.0
+        return 0.0
+
+    def _maybe_auto_engage_hikvp(self, seq_len: int) -> bool:
+        """
+        Engages HiKVPStore automatically in `hikvp_mode='auto'` when sequence length
+        or GPU VRAM utilization crosses the configured watermark.
+        """
+        if self.hikvp_mode != "auto" or self.hikvp_store is not None:
+            return False
+        reason: Optional[str] = None
+        if int(seq_len) >= self.hikvp_auto_seq_threshold:
+            reason = f"seq_threshold({seq_len}>={self.hikvp_auto_seq_threshold})"
+        else:
+            vram_util = self._probe_vram_utilization()
+            if vram_util >= self.hikvp_auto_vram_watermark:
+                reason = f"vram_watermark({vram_util:.2f}>={self.hikvp_auto_vram_watermark:.2f})"
+        if reason is None:
+            return False
+        cfg = self.hikvp_config if self.hikvp_config is not None else HiKVPConfig()
+        self.hikvp_config = cfg
+        self.hikvp_store = HiKVPStore(
+            num_layers=self.num_layers,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            head_roles=self.head_roles,
+            config=cfg,
+            U_Q=self.U_Q,
+        )
+        self._hikvp_trigger_reason = reason
+        return True
+
     def hikvp_telemetry(self) -> Dict[str, Any]:
         """Returns HiKVP offload + AtlasMemoryBank Rectangular Attention telemetry."""
-        if self.hikvp_store is None and self.atlas_bank is None and self._atlas_retrievals == 0:
+        if (
+            self.hikvp_store is None
+            and self.atlas_bank is None
+            and self._atlas_retrievals == 0
+            and self.hikvp_mode == "off"
+        ):
             return {}
         tel: Dict[str, Any] = dict(self.hikvp_store.telemetry()) if self.hikvp_store is not None else {}
+        tel["hikvp_mode"] = self.hikvp_mode
+        tel["hikvp_engaged"] = self.hikvp_store is not None
+        tel["hikvp_trigger_reason"] = self._hikvp_trigger_reason
+        tel["hikvp_auto_seq_threshold"] = int(self.hikvp_auto_seq_threshold)
+        tel["hikvp_auto_vram_watermark"] = float(self.hikvp_auto_vram_watermark)
         tel["draft_pcie_bytes"] = int(self._draft_pcie_bytes)
         tel["atlas_attached"] = self.atlas_bank is not None
         tel["atlas_retrievals"] = int(self._atlas_retrievals)
@@ -1153,6 +1221,8 @@ class StoikovKVCache(DynamicCache):
 
         # Query controller (update HMM on layer 0 or via custom controller_fn)
         seq_after = start_pos + q_len
+        if layer_idx == 0:
+            self._maybe_auto_engage_hikvp(seq_after)
         if self.controller_fn is not None:
             beta_t, keep_ratio, s_budget = self.controller_fn(layer_idx, seq_after)
         elif layer_idx == 0:
@@ -1275,6 +1345,10 @@ class StoikovKVCache(DynamicCache):
 
         # H2O heavy-hitter budget: k = int(seq_len * keep_ratio)
         k_budget = max(1, int(total_seq_len * keep_ratio))
+
+        # Adaptive HiKVP watermark check: engage offloaded paging seamlessly on long
+        # contexts or high GPU VRAM pressure without hurting short-context latency.
+        self._maybe_auto_engage_hikvp(total_seq_len)
 
         # Vectorized multi-head batch encode for non-offloaded ROLE_DIFFUSE_LEXICO heads:
         # Packs [K_pre_rope, V] across all Lexico heads in this layer into ONE [2, B, H_lex, n_over, D]

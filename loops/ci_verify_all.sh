@@ -7,16 +7,17 @@ cd "$ROOT"
 PY="$ROOT/.venv/bin/python"
 
 echo "=== [1/5] Static Lint Check (ruff: E, F, W, B) ==="
-"$ROOT/.venv/bin/ruff" check --select E,F,W,B --ignore E501 src/stoikov_kv/eka_engine.py src/stoikov_kv/event_bus.py src/stoikov_kv/kv_transport.py tests/test_industry_verification.py tests/test_event_bus.py tests/test_grafana_prometheus_otel.py tests/test_distributed_apache_grade.py
+"$ROOT/.venv/bin/ruff" check --select E,F,W,B --ignore E501 src/stoikov_kv/eka_engine.py src/stoikov_kv/event_bus.py src/stoikov_kv/kv_transport.py src/stoikov_kv/cluster_router.py server/routes/router.py tests/test_industry_verification.py tests/test_event_bus.py tests/test_grafana_prometheus_otel.py tests/test_distributed_apache_grade.py tests/test_cluster_hikvp_vllm.py
 
 echo "=== [2/5] Security Audit Loop (static invariants + 8/8 security tests) ==="
 bash loops/security_audit_loop.sh
 
 echo "=== [3/5] Core + Industry Verification Suite with Branch Coverage ==="
-PYTHONPATH=src "$PY" -m pytest \
+PYTHONPATH=src:. "$PY" -m pytest \
   tests/test_industry_verification.py \
   tests/test_grafana_prometheus_otel.py \
   tests/test_distributed_apache_grade.py \
+  tests/test_cluster_hikvp_vllm.py \
   tests/test_fused_sdpa_and_cuda_graph.py \
   tests/test_cache_and_speculative.py \
   tests/test_event_bus.py \

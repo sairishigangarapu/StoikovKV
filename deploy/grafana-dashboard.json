@@ -1,0 +1,44 @@
+{
+  "title": "StoikovKV Cluster Inference Economics & GPU Telemetry",
+  "uid": "stoikov-kv-cluster-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "TTFT p95 (ms)",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "targets": [{ "expr": "stoikov_ttft_p95_ms", "legendFormat": "{{model}} ({{instance}})" }]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "ITL p95 (ms)",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "targets": [{ "expr": "stoikov_itl_p95_ms", "legendFormat": "{{model}} ({{instance}})" }]
+    },
+    {
+      "id": 3,
+      "type": "gauge",
+      "title": "SLO Goodput (%)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "targets": [{ "expr": "stoikov_goodput_pct", "legendFormat": "{{model}}" }]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "GPU VRAM Used (MiB)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [{ "expr": "stoikov_gpu_vram_used_mb", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "GPU Power Draw (W)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [{ "expr": "stoikov_gpu_power_watts", "legendFormat": "{{instance}}" }]
+    }
+  ]
+}

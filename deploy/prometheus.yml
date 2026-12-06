@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "stoikov-kv-workers"
+    metrics_path: "/api/v1/otel/metrics"
+    static_configs:
+      - targets:
+          - "stoikov-worker-1:8000"
+          - "stoikov-worker-2:8000"
+        labels:
+          cluster: "stoikov-prod"

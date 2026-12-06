@@ -35,6 +35,10 @@ class CacheConfig(BaseSettings):
     sink_tokens: int = 4
     sink_bonus: float = 100.0
     lambda1: float = 0.04
+    hikvp_mode: str = "auto"
+    hikvp_auto_seq_threshold: int = 16384
+    hikvp_auto_vram_watermark: float = 0.80
+    hikvp_cold_dir: Optional[str] = os.environ.get("STOIKOV_HIKVP_COLD_DIR", "").strip() or None
 
 
 class ServerConfig(BaseSettings):
