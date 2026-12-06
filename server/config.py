@@ -68,3 +68,6 @@ def load_yaml_config(path: Path, cls):
 model_config = load_yaml_config(CONFIG_DIR / "model.yaml", ModelConfig)
 cache_config = load_yaml_config(CONFIG_DIR / "cache.yaml", CacheConfig)
 server_config = load_yaml_config(CONFIG_DIR / "server.yaml", ServerConfig)
+_env_host = (os.environ.get("STOIKOV_HOST") or os.environ.get("HOST") or "").strip()
+if _env_host:
+    server_config.host = _env_host
