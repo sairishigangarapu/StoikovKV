@@ -46,21 +46,16 @@ image = (
         "prometheus-client>=0.20.0",
         "nvidia-ml-py>=12.535.0",
     )
-    .add_local_dir(
-        ".",
-        remote_path="/app",
-        ignore=[
-            ".git",
-            ".venv",
-            "__pycache__",
-            ".pytest_cache",
-            ".ruff_cache",
-            ".hypothesis",
-            "artifacts",
-            "node_modules",
-        ],
-    )
 )
+
+REPO_URL = "https://github.com/sairishigangarapu/StoikovKV.git"
+
+
+def _ensure_repo() -> None:
+    if not os.path.isdir("/app/.git"):
+        subprocess.run(f"git clone --depth 1 {REPO_URL} /app", shell=True, check=True)
+    else:
+        subprocess.run("git pull --ff-only", shell=True, cwd="/app", check=True)
 
 
 def _run(cmd: str) -> None:
@@ -71,6 +66,7 @@ def _run(cmd: str) -> None:
 
 @app.function(image=image, gpu="H100", timeout=600)
 def run_single_gpu_suite() -> None:
+    _ensure_repo()
     _run("nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv")
     _run(
         "pytest "
@@ -89,6 +85,7 @@ def run_single_gpu_suite() -> None:
 
 @app.function(image=image, gpu="A100:2", timeout=600)
 def run_multi_gpu_nccl_test() -> None:
+    _ensure_repo()
     _run("nvidia-smi --query-gpu=index,name,memory.total --format=csv")
     nccl_script = (
         "import os, time, torch, torch.distributed as dist; "
