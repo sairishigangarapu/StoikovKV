@@ -1,0 +1,23 @@
+[Unit]
+Description=StoikovKV 2.0 Rust-Native Quantitative Inference & Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stoikov
+Group=stoikov
+ExecStart=/usr/local/bin/stoikov serve --host 127.0.0.1 --port 8000 --wal-dir /var/lib/stoikov/wal
+Restart=on-failure
+RestartSec=3
+MemoryHigh=12G
+MemoryMax=14G
+MemorySwapMax=0
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/stoikov/wal
+
+[Install]
+WantedBy=multi-user.target

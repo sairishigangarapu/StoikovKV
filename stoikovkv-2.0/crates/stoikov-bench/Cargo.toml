@@ -1,0 +1,31 @@
+[package]
+name = "stoikov-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bench]]
+name = "stoikov_microbenches"
+harness = false
+
+[dependencies]
+stoikov-core.workspace = true
+stoikov-quant.workspace = true
+stoikov-calibration.workspace = true
+stoikov-codec.workspace = true
+stoikov-cuda.workspace = true
+stoikov-cache.workspace = true
+stoikov-memory.workspace = true
+stoikov-models.workspace = true
+stoikov-speculation.workspace = true
+stoikov-wal.workspace = true
+stoikov-transport.workspace = true
+stoikov-cluster.workspace = true
+stoikov-distributed.workspace = true
+stoikov-observability.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true

@@ -1,0 +1,100 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/stoikov-core",
+    "crates/stoikov-quant",
+    "crates/stoikov-controller",
+    "crates/stoikov-calibration",
+    "crates/stoikov-codec",
+    "crates/stoikov-cuda",
+    "crates/stoikov-cache",
+    "crates/stoikov-memory",
+    "crates/stoikov-models",
+    "crates/stoikov-speculation",
+    "crates/stoikov-wal",
+    "crates/stoikov-transport",
+    "crates/stoikov-cluster",
+    "crates/stoikov-distributed",
+    "crates/stoikov-observability",
+    "crates/stoikov-server",
+    "crates/stoikov-cli",
+    "crates/stoikov-bench",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/sairishigangarapu/StoikovKV"
+authors = ["Sai Rishi Gangarapu <sairishi@stoikovkv.dev>"]
+
+[workspace.dependencies]
+# Internal workspace crates
+stoikov-core = { path = "crates/stoikov-core" }
+stoikov-quant = { path = "crates/stoikov-quant" }
+stoikov-controller = { path = "crates/stoikov-controller" }
+stoikov-calibration = { path = "crates/stoikov-calibration" }
+stoikov-codec = { path = "crates/stoikov-codec" }
+stoikov-cuda = { path = "crates/stoikov-cuda" }
+stoikov-cache = { path = "crates/stoikov-cache" }
+stoikov-memory = { path = "crates/stoikov-memory" }
+stoikov-models = { path = "crates/stoikov-models" }
+stoikov-speculation = { path = "crates/stoikov-speculation" }
+stoikov-wal = { path = "crates/stoikov-wal" }
+stoikov-transport = { path = "crates/stoikov-transport" }
+stoikov-cluster = { path = "crates/stoikov-cluster" }
+stoikov-distributed = { path = "crates/stoikov-distributed" }
+stoikov-observability = { path = "crates/stoikov-observability" }
+stoikov-server = { path = "crates/stoikov-server" }
+
+# Serialization & Config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+
+# Numerics & Parallelism
+half = { version = "2.4", features = ["serde", "bytemuck"] }
+rayon = "1.10"
+rand = "0.8"
+rand_chacha = "0.3"
+
+# Crypto, Hashing & Integrity
+blake2 = "0.10"
+crc32fast = "1.4"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+hex = "0.4"
+base64 = "0.22"
+
+# System, OS, Filesystem, Memory
+libc = "0.2"
+memmap2 = "0.9"
+fs2 = "0.4"
+tempfile = "3.13"
+uuid = { version = "1.11", features = ["v4"] }
+
+# Async, HTTP & CLI
+tokio = { version = "1.41", features = ["full"] }
+tokio-stream = "0.1"
+axum = { version = "0.7", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+http = "1.1"
+bytes = "1.8"
+url = "2.5"
+clap = { version = "4.5", features = ["derive", "env"] }
+
+# Error handling & Observability
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Testing & Benchmarking
+proptest = "1.5"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

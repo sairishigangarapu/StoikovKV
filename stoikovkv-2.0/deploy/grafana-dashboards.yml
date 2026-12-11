@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: StoikovKV 2.0 Dashboards
+    orgId: 1
+    folder: StoikovKV 2.0
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards

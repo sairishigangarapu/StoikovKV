@@ -1,0 +1,17 @@
+[package]
+name = "stoikov-speculation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stoikov-core.workspace = true
+stoikov-quant.workspace = true
+stoikov-cache.workspace = true
+stoikov-models.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+stoikov-calibration.workspace = true

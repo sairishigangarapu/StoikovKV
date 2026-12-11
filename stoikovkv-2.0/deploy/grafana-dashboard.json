@@ -1,0 +1,249 @@
+{
+  "uid": "stoikovkv-2-telemetry-hud",
+  "title": "StoikovKV 2.0 — Live Inference, Thermal & System HUD",
+  "tags": ["stoikov-kv", "llm", "thermal", "slo", "prometheus"],
+  "style": "dark",
+  "timezone": "browser",
+  "refresh": "2s",
+  "schemaVersion": 39,
+  "version": 2,
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "DECODE SPEED",
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 6 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum(stoikov_inference_output_tokens_per_sec)",
+          "legendFormat": "tok/s",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "graphMode": "area",
+        "colorMode": "value",
+        "justifyMode": "auto",
+        "textMode": "value_and_name",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "tok/s",
+          "decimals": 1,
+          "color": { "mode": "fixed", "fixedColor": "text" }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "TOKENS / TTFT / ITL / KV SAVED",
+      "gridPos": { "x": 0, "y": 6, "w": 8, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(stoikov_inference_output_tokens_total)", "legendFormat": "tokens", "refId": "A" },
+        { "expr": "max(stoikov_inference_ttft_p95_ms)", "legendFormat": "ttft (ms)", "refId": "B" },
+        { "expr": "max(stoikov_inference_itl_p95_ms)", "legendFormat": "itl (ms)", "refId": "C" },
+        { "expr": "avg(stoikov_inference_kv_savings_percent)", "legendFormat": "kv saved %", "refId": "D" }
+      ],
+      "options": {
+        "graphMode": "none",
+        "colorMode": "value",
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "ttft (ms)" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "green", "value": null },
+                    { "color": "orange", "value": 1000 },
+                    { "color": "red", "value": 2500 }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "kv saved %" },
+            "properties": [{ "id": "unit", "value": "percent" }]
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "type": "bargauge",
+      "title": "GPU (util / vram / power / temp)",
+      "gridPos": { "x": 0, "y": 10, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "max(stoikov_gpu_utilization_percent)", "legendFormat": "util %", "refId": "A" },
+        {
+          "expr": "max(100 * stoikov_gpu_vram_used_megabytes / clamp_min(stoikov_gpu_vram_total_megabytes, 1))",
+          "legendFormat": "vram %",
+          "refId": "B"
+        },
+        { "expr": "max(stoikov_gpu_power_watts)", "legendFormat": "power W", "refId": "C" },
+        { "expr": "max(stoikov_gpu_temperature_celsius)", "legendFormat": "temp °C", "refId": "D" }
+      ],
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "text", "value": null },
+              { "color": "orange", "value": 78 },
+              { "color": "red", "value": 86 }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "power W" },
+            "properties": [
+              { "id": "unit", "value": "watt" },
+              { "id": "max", "value": 175 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "temp °C" },
+            "properties": [
+              { "id": "unit", "value": "celsius" },
+              { "id": "max", "value": 100 }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "type": "bargauge",
+      "title": "SYSTEM (cpu / cpu temp / ram / swap)",
+      "gridPos": { "x": 0, "y": 17, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "max(stoikov_system_cpu_utilization_percent)", "legendFormat": "cpu %", "refId": "A" },
+        { "expr": "max(stoikov_system_cpu_temperature_celsius)", "legendFormat": "cpu temp °C", "refId": "B" },
+        {
+          "expr": "max(100 * stoikov_system_ram_used_megabytes / clamp_min(stoikov_system_ram_total_megabytes, 1))",
+          "legendFormat": "ram %",
+          "refId": "C"
+        },
+        {
+          "expr": "max(100 * stoikov_system_swap_used_megabytes / clamp_min(stoikov_system_swap_total_megabytes, 1))",
+          "legendFormat": "swap %",
+          "refId": "D"
+        }
+      ],
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "text", "value": null },
+              { "color": "orange", "value": 80 },
+              { "color": "red", "value": 92 }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "cpu temp °C" },
+            "properties": [{ "id": "unit", "value": "celsius" }]
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "GPU Temp vs. CPU Temp (°C) — Thermal Alert Thresholds",
+      "gridPos": { "x": 8, "y": 0, "w": 16, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "stoikov_gpu_temperature_celsius", "legendFormat": "GPU {{name}} °C", "refId": "A" },
+        { "expr": "stoikov_system_cpu_temperature_celsius", "legendFormat": "CPU {{node}} °C", "refId": "B" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "thresholdsStyle": { "mode": "line" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 78 },
+              { "color": "red", "value": 86 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "TTFT p95 (ms) & Decode Throughput (tok/s)",
+      "gridPos": { "x": 8, "y": 8, "w": 16, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "stoikov_inference_ttft_p95_ms", "legendFormat": "TTFT p95 (ms) [{{model}}]", "refId": "A" },
+        { "expr": "stoikov_inference_output_tokens_per_sec", "legendFormat": "Decode tok/s [{{model}}]", "refId": "B" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "lineWidth": 2, "fillOpacity": 10 }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "alertlist",
+      "title": "ACTIVE THERMAL, TTFT & MEMORY ALERTS",
+      "gridPos": { "x": 8, "y": 16, "w": 16, "h": 8 },
+      "options": {
+        "alertInstanceLabelFilter": "{service=\"stoikov-kv\"}",
+        "showOptions": "current",
+        "sortOrder": 1,
+        "stateFilter": { "firing": true, "pending": true, "noData": false, "normal": false, "error": true }
+      }
+    }
+  ]
+}

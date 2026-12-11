@@ -1,0 +1,13 @@
+[package]
+name = "stoikov-distributed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stoikov-core.workspace = true
+stoikov-controller.workspace = true
+stoikov-cluster.workspace = true
+stoikov-transport.workspace = true
+serde.workspace = true
+serde_json.workspace = true

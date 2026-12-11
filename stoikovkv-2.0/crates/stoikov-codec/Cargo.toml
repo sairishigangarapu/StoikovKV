@@ -1,0 +1,12 @@
+[package]
+name = "stoikov-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stoikov-core.workspace = true
+stoikov-calibration.workspace = true
+half.workspace = true
+serde.workspace = true
+rayon.workspace = true

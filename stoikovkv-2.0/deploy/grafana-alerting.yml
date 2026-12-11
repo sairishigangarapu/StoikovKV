@@ -1,0 +1,114 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: StoikovKV Thermal & SLO Alerts
+    folder: StoikovKV 2.0
+    interval: 10s
+    rules:
+      - uid: stoikov_gpu_temp_crit
+        title: GPU Temperature Critical (>86C)
+        condition: C
+        for: 15s
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          subsystem: thermal
+        annotations:
+          summary: "GPU temperature exceeded 86°C — thermal throttle risk"
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: { from: 60, to: 0 }
+            model:
+              expr: max(stoikov_gpu_temperature_celsius)
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [86] }
+              refId: C
+
+      - uid: stoikov_cpu_temp_crit
+        title: CPU Temperature Critical (>92C)
+        condition: C
+        for: 15s
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          subsystem: thermal
+        annotations:
+          summary: "Host CPU package temperature exceeded 92°C"
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: { from: 60, to: 0 }
+            model:
+              expr: max(stoikov_system_cpu_temperature_celsius)
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [92] }
+              refId: C
+
+      - uid: stoikov_ttft_p95_warn
+        title: High TTFT p95 (>1000ms)
+        condition: C
+        for: 20s
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          subsystem: inference
+        annotations:
+          summary: "TTFT p95 exceeded 1000ms SLO — trigger AutoCompaction"
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: { from: 60, to: 0 }
+            model:
+              expr: max(stoikov_inference_ttft_p95_ms)
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [1000] }
+              refId: C
+
+      - uid: stoikov_vram_pressure_warn
+        title: High GPU VRAM Utilization (>85%)
+        condition: C
+        for: 20s
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          subsystem: memory
+        annotations:
+          summary: "GPU VRAM exceeded 85% watermark"
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: { from: 60, to: 0 }
+            model:
+              expr: max(100 * stoikov_gpu_vram_used_megabytes / clamp_min(stoikov_gpu_vram_total_megabytes, 1))
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [85] }
+              refId: C

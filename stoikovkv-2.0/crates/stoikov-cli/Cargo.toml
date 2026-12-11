@@ -1,0 +1,23 @@
+[package]
+name = "stoikov-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stoikov"
+path = "src/main.rs"
+
+[dependencies]
+stoikov-core.workspace = true
+stoikov-quant.workspace = true
+stoikov-calibration.workspace = true
+stoikov-cache.workspace = true
+stoikov-models.workspace = true
+stoikov-speculation.workspace = true
+stoikov-server.workspace = true
+stoikov-cuda.workspace = true
+clap.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde_json.workspace = true

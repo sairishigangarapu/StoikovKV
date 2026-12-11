@@ -1,0 +1,143 @@
+groups:
+  - name: stoikov_kv_slo_and_cluster_alerts
+    interval: 5s
+    rules:
+      - alert: StoikovWorkerDown
+        expr: up{job="stoikov-kv-workers"} == 0
+        for: 15s
+        labels:
+          severity: critical
+          service: stoikov-kv
+        annotations:
+          summary: "StoikovKV worker {{ $labels.instance }} is DOWN"
+          description: "Prometheus failed to scrape {{ $labels.instance }} for >15s."
+
+      - alert: StoikovHighTTFTP95
+        expr: stoikov_inference_ttft_p95_ms > 1000
+        for: 20s
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "High TTFT p95 ({{ $value | printf \"%.1f\" }} ms)"
+          description: "Time-to-First-Token p95 exceeded 1000ms SLO threshold."
+
+      - alert: StoikovCriticalTTFTP95
+        expr: stoikov_inference_ttft_p95_ms > 2500
+        for: 15s
+        labels:
+          severity: critical
+          service: stoikov-kv
+        annotations:
+          summary: "CRITICAL TTFT p95 ({{ $value | printf \"%.1f\" }} ms)"
+          description: "TTFT p95 exceeded 2500ms; enable AutoCompaction or shed prefill load."
+
+      - alert: StoikovHighITLP95
+        expr: stoikov_inference_itl_p95_ms > 60
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "High ITL p95 ({{ $value | printf \"%.1f\" }} ms)"
+          description: "Inter-token latency p95 exceeded 60ms SLO threshold."
+
+      - alert: StoikovSLOGoodputBreach
+        expr: stoikov_inference_goodput_percent < 95
+        for: 30s
+        labels:
+          severity: critical
+          service: stoikov-kv
+        annotations:
+          summary: "SLO Goodput breach ({{ $value | printf \"%.1f\" }}%)"
+          description: "Cluster SLO goodput dropped below 95%."
+
+      - alert: StoikovEventBusBackpressure
+        expr: increase(stoikov_event_bus_producer_dropped_total[5m]) > 0
+        for: 15s
+        labels:
+          severity: warning
+          service: stoikov-kv
+        annotations:
+          summary: "Telemetry WAL producer dropping events"
+          description: "NonBlockingEventProducer dropped telemetry events under backpressure."
+
+  - name: stoikov_kv_thermal_and_hardware_alerts
+    interval: 5s
+    rules:
+      - alert: StoikovGpuTempWarning
+        expr: stoikov_gpu_temperature_celsius > 78
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+          subsystem: thermal
+        annotations:
+          summary: "GPU temperature high on {{ $labels.node }} ({{ $value }}°C)"
+          description: "GPU {{ $labels.name }} exceeded 78°C warning threshold."
+
+      - alert: StoikovGpuTempCritical
+        expr: stoikov_gpu_temperature_celsius > 86
+        for: 15s
+        labels:
+          severity: critical
+          service: stoikov-kv
+          subsystem: thermal
+        annotations:
+          summary: "CRITICAL GPU thermal throttle on {{ $labels.node }} ({{ $value }}°C)"
+          description: "GPU {{ $labels.name }} exceeded 86°C; thermal throttling / shutdown risk."
+
+      - alert: StoikovCpuTempWarning
+        expr: stoikov_system_cpu_temperature_celsius > 80
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+          subsystem: thermal
+        annotations:
+          summary: "CPU temperature high on {{ $labels.node }} ({{ $value }}°C)"
+          description: "Host CPU package temperature exceeded 80°C warning threshold."
+
+      - alert: StoikovCpuTempCritical
+        expr: stoikov_system_cpu_temperature_celsius > 92
+        for: 15s
+        labels:
+          severity: critical
+          service: stoikov-kv
+          subsystem: thermal
+        annotations:
+          summary: "CRITICAL CPU overheating on {{ $labels.node }} ({{ $value }}°C)"
+          description: "Host CPU package temperature exceeded 92°C; reduce Rayon / prefill load."
+
+      - alert: StoikovHighVRAMPressure
+        expr: (stoikov_gpu_vram_used_megabytes / clamp_min(stoikov_gpu_vram_total_megabytes, 1)) > 0.85
+        for: 20s
+        labels:
+          severity: warning
+          service: stoikov-kv
+          subsystem: memory
+        annotations:
+          summary: "High GPU VRAM utilization on {{ $labels.node }}"
+          description: "VRAM exceeded 85% watermark; HiKVP cold spill & AutoCompaction should engage."
+
+      - alert: StoikovHighRamPressure
+        expr: (stoikov_system_ram_used_megabytes / clamp_min(stoikov_system_ram_total_megabytes, 1)) > 0.88
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+          subsystem: memory
+        annotations:
+          summary: "High host RAM usage on {{ $labels.node }}"
+          description: "Host RAM exceeded 88%; risk of OS OOM or swap thrashing."
+
+      - alert: StoikovHighSwapThrashing
+        expr: (stoikov_system_swap_used_megabytes / clamp_min(stoikov_system_swap_total_megabytes, 1)) > 0.50
+        for: 30s
+        labels:
+          severity: warning
+          service: stoikov-kv
+          subsystem: memory
+        annotations:
+          summary: "Host swap thrashing on {{ $labels.node }}"
+          description: "Swap usage exceeded 50%; reduce pinned CPU expert cache budget."

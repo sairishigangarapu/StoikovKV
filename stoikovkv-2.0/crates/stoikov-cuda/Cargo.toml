@@ -1,0 +1,11 @@
+[package]
+name = "stoikov-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stoikov-core.workspace = true
+libc.workspace = true
+half.workspace = true
+serde.workspace = true

@@ -1,0 +1,62 @@
+services:
+  stoikov-worker-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stoikov-worker-1
+    environment:
+      - STOIKOV_NODE_ID=stoikov-worker-1
+      - STOIKOV_HOST=0.0.0.0
+      - STOIKOV_WAL_DIR=/var/lib/stoikov/wal
+    ports:
+      - "8001:8000"
+    volumes:
+      - stoikov_wal_1:/var/lib/stoikov/wal
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8000"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  stoikov-worker-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stoikov-worker-2
+    environment:
+      - STOIKOV_NODE_ID=stoikov-worker-2
+      - STOIKOV_HOST=0.0.0.0
+      - STOIKOV_WAL_DIR=/var/lib/stoikov/wal
+    ports:
+      - "8002:8000"
+    volumes:
+      - stoikov_wal_2:/var/lib/stoikov/wal
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: stoikov-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus-alerts.yml:/etc/prometheus/prometheus-alerts.yml:ro
+    depends_on:
+      - stoikov-worker-1
+      - stoikov-worker-2
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: stoikov-grafana
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./deploy/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./deploy/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./deploy/grafana-alerting.yml:/etc/grafana/provisioning/alerting/alerting.yml:ro
+      - ./deploy/grafana-dashboard.json:/var/lib/grafana/dashboards/stoikov.json:ro
+    depends_on:
+      - prometheus
+
+volumes:
+  stoikov_wal_1:
+  stoikov_wal_2:
