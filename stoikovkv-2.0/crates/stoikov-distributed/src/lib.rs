@@ -7,12 +7,135 @@
 //! - Failure detection, graceful degradation, and worker recovery via `RecoveryController`
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use stoikov_cluster::{PrefixAwareClusterRouter, RouteDecision};
 use stoikov_controller::RecoveryController;
 use stoikov_core::{RecoveryState, StoikovError, StoikovResult, TensorData};
 use stoikov_transport::{detect_best_transport_backend, KVTransportClient, KVTransportServer};
+
+pub const DEFAULT_MAX_IDEMPOTENCY_ENTRIES: usize = 8192;
+pub const DEFAULT_IDEMPOTENCY_TTL_SECS: u64 = 300;
+pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: usize = 3;
+pub const DEFAULT_CIRCUIT_COOLDOWN_SECS: u64 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+#[derive(Debug, Clone)]
+struct NodeCircuit {
+    consecutive_failures: usize,
+    opened_at: Option<Instant>,
+}
+
+/// Per-node circuit breaker preventing retry storms against dead Prefill/Decode endpoints.
+#[derive(Debug, Clone)]
+pub struct CircuitBreaker {
+    failure_threshold: usize,
+    cooldown: Duration,
+    nodes: Arc<Mutex<HashMap<String, NodeCircuit>>>,
+}
+
+impl CircuitBreaker {
+    pub fn new(failure_threshold: usize, cooldown: Duration) -> Self {
+        Self {
+            failure_threshold: failure_threshold.max(1),
+            cooldown,
+            nodes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn state(&self, endpoint: &str) -> CircuitState {
+        let guard = self.nodes.lock().unwrap();
+        let Some(c) = guard.get(endpoint) else {
+            return CircuitState::Closed;
+        };
+        if c.consecutive_failures < self.failure_threshold {
+            return CircuitState::Closed;
+        }
+        match c.opened_at {
+            Some(t) if t.elapsed() < self.cooldown => CircuitState::Open,
+            _ => CircuitState::HalfOpen,
+        }
+    }
+
+    pub fn allow_request(&self, endpoint: &str) -> bool {
+        !matches!(self.state(endpoint), CircuitState::Open)
+    }
+
+    pub fn record_success(&self, endpoint: &str) {
+        let mut guard = self.nodes.lock().unwrap();
+        guard.remove(endpoint);
+    }
+
+    pub fn record_failure(&self, endpoint: &str) -> CircuitState {
+        let mut guard = self.nodes.lock().unwrap();
+        let entry = guard.entry(endpoint.to_string()).or_insert(NodeCircuit {
+            consecutive_failures: 0,
+            opened_at: None,
+        });
+        entry.consecutive_failures += 1;
+        if entry.consecutive_failures >= self.failure_threshold {
+            entry.opened_at = Some(Instant::now());
+            CircuitState::Open
+        } else {
+            CircuitState::Closed
+        }
+    }
+}
+
+struct BoundedIdempotencyCache {
+    max_entries: usize,
+    ttl: Duration,
+    order: VecDeque<String>,
+    map: HashMap<String, (DisaggregatedPlan, Instant)>,
+}
+
+impl BoundedIdempotencyCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<DisaggregatedPlan> {
+        if let Some((plan, ts)) = self.map.get(key) {
+            if ts.elapsed() <= self.ttl {
+                return Some(plan.clone());
+            }
+            self.map.remove(key);
+            self.order.retain(|k| k != key);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: String, plan: DisaggregatedPlan) {
+        if self.map.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, (plan, Instant::now()));
+        while self.map.len() > self.max_entries {
+            if let Some(ev) = self.order.pop_front() {
+                self.map.remove(&ev);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisaggregatedPlan {
@@ -32,25 +155,54 @@ pub struct HandoffResult {
     pub retries_used: usize,
 }
 
-/// Coordinates disaggregated prefill/decode routing, KV transfer, idempotency, and recovery.
+/// Coordinates disaggregated prefill/decode routing, KV transfer, bounded idempotency,
+/// per-node circuit breaking, and recovery.
 pub struct DistributedCoordinator {
     pub router: PrefixAwareClusterRouter,
     pub recovery: RecoveryController,
+    pub circuit_breaker: CircuitBreaker,
     pub max_retries: usize,
-    idempotency_cache: Arc<Mutex<HashMap<String, DisaggregatedPlan>>>,
+    pub base_backoff_ms: u64,
+    idempotency_cache: Arc<Mutex<BoundedIdempotencyCache>>,
 }
 
 impl DistributedCoordinator {
     pub fn new(router: PrefixAwareClusterRouter, max_retries: usize) -> Self {
+        Self::with_limits(
+            router,
+            max_retries,
+            DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
+            Duration::from_secs(DEFAULT_IDEMPOTENCY_TTL_SECS),
+        )
+    }
+
+    pub fn with_limits(
+        router: PrefixAwareClusterRouter,
+        max_retries: usize,
+        max_idempotency_entries: usize,
+        idempotency_ttl: Duration,
+    ) -> Self {
         Self {
             router,
             recovery: RecoveryController::new("distributed_coordinator", 15.0, 256),
+            circuit_breaker: CircuitBreaker::new(
+                DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+                Duration::from_secs(DEFAULT_CIRCUIT_COOLDOWN_SECS),
+            ),
             max_retries: max_retries.max(1),
-            idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
+            base_backoff_ms: 2,
+            idempotency_cache: Arc::new(Mutex::new(BoundedIdempotencyCache::new(
+                max_idempotency_entries,
+                idempotency_ttl,
+            ))),
         }
     }
 
-    /// Plans disaggregated Prefill -> Decode placement with idempotent request deduplication.
+    pub fn idempotency_cache_len(&self) -> usize {
+        self.idempotency_cache.lock().unwrap().len()
+    }
+
+    /// Plans disaggregated Prefill -> Decode placement with bounded LRU+TTL idempotent deduplication.
     pub fn plan_request(
         &self,
         request_id: &str,
@@ -58,11 +210,10 @@ impl DistributedCoordinator {
         prefix: &str,
     ) -> StoikovResult<DisaggregatedPlan> {
         {
-            let guard = self.idempotency_cache.lock().unwrap();
-            if let Some(existing) = guard.get(idempotency_key) {
-                let mut copy = existing.clone();
-                copy.deduplicated = true;
-                return Ok(copy);
+            let mut guard = self.idempotency_cache.lock().unwrap();
+            if let Some(mut existing) = guard.get(idempotency_key) {
+                existing.deduplicated = true;
+                return Ok(existing);
             }
         }
 
@@ -90,8 +241,8 @@ impl DistributedCoordinator {
         Ok(plan)
     }
 
-    /// Executes a verified Prefill -> Decode KV handoff over TCP with bounded retries and
-    /// explicit failure transitions in `RecoveryController`.
+    /// Executes a verified Prefill -> Decode KV handoff over TCP with per-node circuit breaking,
+    /// exponential backoff + jitter retries, and explicit failure transitions in `RecoveryController`.
     pub fn execute_tcp_kv_handoff(
         &self,
         prefill_server: &KVTransportServer,
@@ -99,12 +250,30 @@ impl DistributedCoordinator {
         request_id: &str,
         kv_tensors: &BTreeMap<String, TensorData>,
     ) -> StoikovResult<HandoffResult> {
+        let endpoint = format!("{}:{}", decode_client.host, decode_client.port);
+        if !self.circuit_breaker.allow_request(&endpoint) {
+            return Err(StoikovError::BackendUnavailable(format!(
+                "circuit breaker OPEN for prefill endpoint '{endpoint}'"
+            )));
+        }
+
         let bytes = prefill_server.put_kv(request_id, kv_tensors, None)?;
         let mut last_err = None;
         for attempt in 0..self.max_retries {
+            if attempt > 0 {
+                // Exponential backoff + deterministic jitter capped at 50ms
+                let exp_ms = self
+                    .base_backoff_ms
+                    .saturating_mul(1u64 << attempt.min(5))
+                    .min(50);
+                let jitter_us =
+                    ((request_id.len() as u64).wrapping_mul(131) + attempt as u64 * 37) % 1000;
+                std::thread::sleep(Duration::from_micros(exp_ms * 1000 + jitter_us));
+            }
             match decode_client.fetch_kv(request_id) {
                 Ok(pkt) => {
                     if pkt.request_id == request_id {
+                        self.circuit_breaker.record_success(&endpoint);
                         let _ = self.recovery.transition(
                             RecoveryState::Healthy,
                             "kv_handoff_succeeded",
@@ -132,6 +301,7 @@ impl DistributedCoordinator {
                 }
             }
         }
+        self.circuit_breaker.record_failure(&endpoint);
         let _ = self.recovery.transition(
             RecoveryState::Failed,
             "kv_handoff_exhausted",
@@ -197,5 +367,28 @@ mod tests {
         assert!(res.bytes_transferred > 0);
         assert_eq!(res.retries_used, 0);
         srv.close();
+    }
+
+    #[test]
+    fn bounded_idempotency_cache_and_circuit_breaker_fast_fail() {
+        let router = PrefixAwareClusterRouter::with_defaults();
+        router
+            .register_node("w-1", "http://127.0.0.1:8011", "both", "RTX4060", 0.1, 0)
+            .unwrap();
+        let coord = DistributedCoordinator::with_limits(router, 1, 4, Duration::from_secs(60));
+        for i in 0..10 {
+            let _ = coord
+                .plan_request(&format!("r-{i}"), &format!("k-{i}"), "prefix")
+                .unwrap();
+        }
+        assert_eq!(coord.idempotency_cache_len(), 4);
+
+        let cb = CircuitBreaker::new(2, Duration::from_secs(30));
+        assert_eq!(cb.state("10.0.0.1:9000"), CircuitState::Closed);
+        assert_eq!(cb.record_failure("10.0.0.1:9000"), CircuitState::Closed);
+        assert_eq!(cb.record_failure("10.0.0.1:9000"), CircuitState::Open);
+        assert!(!cb.allow_request("10.0.0.1:9000"));
+        cb.record_success("10.0.0.1:9000");
+        assert_eq!(cb.state("10.0.0.1:9000"), CircuitState::Closed);
     }
 }

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -137,7 +137,29 @@ pub trait EventBroker: Send + Sync {
 
 type PartitionLockMap = HashMap<(String, usize), Arc<Mutex<()>>>;
 
-/// Native partitioned append-only WAL with crash recovery, rotation, GC, and `flock` offset commits.
+struct OpenPartitionHandle {
+    file: File,
+    bytes_written: u64,
+    path: PathBuf,
+}
+
+fn fsync_dir(dir: &Path) {
+    if let Ok(df) = File::open(dir) {
+        let _ = unsafe { libc::fsync(df.as_raw_fd()) };
+    }
+}
+
+fn open_wal_append_secure(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Native partitioned append-only WAL with crash recovery, rotation, GC, persistent `O_NOFOLLOW`
+/// file handles, and `flock` + parent-dir `fsync` offset commits.
 pub struct LocalWALBroker {
     pub root_dir: PathBuf,
     pub num_partitions: usize,
@@ -145,6 +167,7 @@ pub struct LocalWALBroker {
     pub max_segments_per_partition: usize,
     pub durability: DurabilityMode,
     part_locks: Mutex<PartitionLockMap>,
+    part_handles: Mutex<HashMap<(String, usize), OpenPartitionHandle>>,
     offsets: Mutex<HashMap<(String, usize), i64>>,
     meta_lock: Mutex<()>,
     consumer_offsets_path: PathBuf,
@@ -161,6 +184,7 @@ impl LocalWALBroker {
     ) -> StoikovResult<Self> {
         let root = root_dir.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
         let consumer_offsets_path = root.join("_consumer_offsets.json");
         let consumer_offsets_lock_path = root.join("_consumer_offsets.lock");
         let broker = Self {
@@ -170,6 +194,7 @@ impl LocalWALBroker {
             max_segments_per_partition: max_segments_per_partition.max(1),
             durability,
             part_locks: Mutex::new(HashMap::new()),
+            part_handles: Mutex::new(HashMap::new()),
             offsets: Mutex::new(HashMap::new()),
             meta_lock: Mutex::new(()),
             consumer_offsets_path,
@@ -348,17 +373,19 @@ impl LocalWALBroker {
             let oldest = all_segs.remove(0);
             let _ = fs::remove_file(oldest);
         }
-        if matches!(self.durability, DurabilityMode::FsyncDir) {
+        if matches!(
+            self.durability,
+            DurabilityMode::Fsync | DurabilityMode::FsyncDir
+        ) {
             if let Some(parent) = pfile.parent() {
-                if let Ok(df) = File::open(parent) {
-                    let _ = unsafe { libc::fsync(df.as_raw_fd()) };
-                }
+                fsync_dir(parent);
             }
         }
         Ok(())
     }
 
-    /// Process-safe consumer-group offset commit using `flock(LOCK_EX)` + atomic temp/fsync/rename.
+    /// Process-safe consumer-group offset commit using `flock(LOCK_EX)` + atomic `O_NOFOLLOW`
+    /// `0o600` temp/fsync/rename + parent-directory `fsync` for POSIX power-loss durability.
     pub fn commit_offset(
         &self,
         group_id: &str,
@@ -372,6 +399,8 @@ impl LocalWALBroker {
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&self.consumer_offsets_lock_path)?;
         lock_file.lock_exclusive()?;
 
@@ -398,11 +427,14 @@ impl LocalWALBroker {
             let mut tf = OpenOptions::new()
                 .create_new(true)
                 .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp_path)?;
             tf.write_all(&serialized)?;
             tf.sync_all()?;
             drop(tf);
             fs::rename(&tmp_path, &self.consumer_offsets_path)?;
+            fsync_dir(&self.root_dir);
             Ok(())
         })();
 
@@ -462,12 +494,29 @@ impl EventBroker for LocalWALBroker {
         for ((topic, part), indices) in grouped {
             let lock = self.get_part_lock(&topic, part);
             let _pguard = lock.lock().unwrap();
-            let pfile = self.partition_path(&topic, part)?;
-            self.maybe_rotate_segment(&topic, part, &pfile)?;
+            let key = (topic.clone(), part);
+
+            // Check cached persistent file handle first (avoids mkdir/chmod/stat/open/close syscalls!)
+            let needs_rotate = {
+                let handles = self.part_handles.lock().unwrap();
+                handles
+                    .get(&key)
+                    .map(|h| h.bytes_written >= self.max_segment_bytes)
+                    .unwrap_or(false)
+            };
+            if needs_rotate {
+                let pfile = {
+                    let mut handles = self.part_handles.lock().unwrap();
+                    handles.remove(&key).map(|h| h.path)
+                };
+                if let Some(pf) = pfile {
+                    self.maybe_rotate_segment(&topic, part, &pf)?;
+                }
+            }
 
             let mut next_offset = {
                 let off_guard = self.offsets.lock().unwrap();
-                *off_guard.get(&(topic.clone(), part)).unwrap_or(&0)
+                *off_guard.get(&key).unwrap_or(&0)
             };
 
             batch_buf.clear();
@@ -479,20 +528,36 @@ impl EventBroker for LocalWALBroker {
                 batch_buf.push(b'\n');
             }
 
-            let mut file = OpenOptions::new().create(true).append(true).open(&pfile)?;
-            file.write_all(&batch_buf)?;
+            // Ensure persistent O_NOFOLLOW + 0o600 handle exists
+            let mut handles = self.part_handles.lock().unwrap();
+            if !handles.contains_key(&key) {
+                let pfile = self.partition_path(&topic, part)?;
+                self.maybe_rotate_segment(&topic, part, &pfile)?;
+                let existing_len = fs::metadata(&pfile).map(|m| m.len()).unwrap_or(0);
+                let file = open_wal_append_secure(&pfile)?;
+                handles.insert(
+                    key.clone(),
+                    OpenPartitionHandle {
+                        file,
+                        bytes_written: existing_len,
+                        path: pfile,
+                    },
+                );
+            }
+            let h = handles.get_mut(&key).unwrap();
+            h.file.write_all(&batch_buf)?;
+            h.bytes_written += batch_buf.len() as u64;
             match self.durability {
                 DurabilityMode::Buffered => {}
-                DurabilityMode::Flush => file.flush()?,
+                DurabilityMode::Flush => h.file.flush()?,
                 DurabilityMode::Fsync | DurabilityMode::FsyncDir => {
-                    file.flush()?;
-                    file.sync_all()?;
+                    h.file.flush()?;
+                    h.file.sync_all()?;
                 }
             }
-            self.offsets
-                .lock()
-                .unwrap()
-                .insert((topic, part), next_offset);
+            drop(handles);
+
+            self.offsets.lock().unwrap().insert(key, next_offset);
             written += indices.len();
         }
         Ok(written)
@@ -555,6 +620,15 @@ pub struct RedpandaKafkaBroker {
     client: Mutex<Option<KafkaWireClient>>,
     pub reachable: AtomicBool,
     pub remote_produced_events: AtomicU64,
+    last_reconnect_ms: AtomicU64,
+    reconnect_cooldown_ms: u64,
+}
+
+fn now_millis_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl RedpandaKafkaBroker {
@@ -574,7 +648,40 @@ impl RedpandaKafkaBroker {
             client: Mutex::new(client_opt),
             reachable: AtomicBool::new(ok),
             remote_produced_events: AtomicU64::new(0),
+            last_reconnect_ms: AtomicU64::new(now_millis_u64()),
+            reconnect_cooldown_ms: 10_000,
         })
+    }
+
+    /// Configures the automatic reconnect probe cooldown after an external broker outage.
+    pub fn with_reconnect_cooldown_ms(mut self, cooldown_ms: u64) -> Self {
+        self.reconnect_cooldown_ms = cooldown_ms.max(50);
+        self
+    }
+
+    fn maybe_reconnect(&self, guard: &mut Option<KafkaWireClient>) {
+        if guard.is_some() {
+            return;
+        }
+        let now = now_millis_u64();
+        let prev = self.last_reconnect_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < self.reconnect_cooldown_ms {
+            return;
+        }
+        if self
+            .last_reconnect_ms
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            if let Ok(cli) = KafkaWireClient::connect_probe(
+                &self.bootstrap_servers,
+                "stoikov-eventbus",
+                Duration::from_millis(100),
+            ) {
+                *guard = Some(cli);
+                self.reachable.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -596,6 +703,7 @@ impl EventBroker for RedpandaKafkaBroker {
         }
 
         let mut guard = self.client.lock().unwrap();
+        self.maybe_reconnect(&mut guard);
         if let Some(ref client) = *guard {
             let mut failed = false;
             for ((topic, part), recs) in &grouped {

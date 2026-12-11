@@ -16,10 +16,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stoikov_core::{DType, StoikovError, StoikovResult, TensorData};
 use subtle::ConstantTimeEq;
 
@@ -31,6 +31,27 @@ pub const FRAME_HEADER_SIZE: usize = 20; // 4 + 4 + 8 + 4
 pub const HMAC_LEN: usize = 32;
 pub const MAX_KV_PACKET_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 pub const MAX_KV_TENSORS_PER_PACKET: usize = 1024;
+pub const DEFAULT_MAX_KV_CONNECTIONS: usize = 64;
+pub const KV_AUTH_REPLAY_WINDOW_MS: i64 = 30_000;
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn compute_request_hmac(token: &[u8], request_id: &str, timestamp_ms: i64) -> Option<String> {
+    let mut mac = HmacSha256::new_from_slice(token).ok()?;
+    mac.update(request_id.as_bytes());
+    mac.update(b"\0");
+    mac.update(timestamp_ms.to_string().as_bytes());
+    Some(hex::encode(mac.finalize().into_bytes()))
+}
+
+fn is_valid_request_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TensorManifestEntry {
@@ -290,13 +311,13 @@ pub fn decode_kv_packet(
     })
 }
 
-/// Bounded LRU KV packet store for `KVTransportServer`.
+/// Bounded zero-copy `Arc<[u8]>` LRU KV packet store for `KVTransportServer`.
 struct PacketStore {
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
     order: VecDeque<String>,
-    map: HashMap<String, Vec<u8>>,
+    map: HashMap<String, Arc<[u8]>>,
 }
 
 impl PacketStore {
@@ -312,12 +333,13 @@ impl PacketStore {
 
     fn put(&mut self, request_id: String, packet: Vec<u8>) -> usize {
         let len = packet.len();
+        let shared: Arc<[u8]> = Arc::from(packet);
         if let Some(old) = self.map.remove(&request_id) {
             self.total_bytes = self.total_bytes.saturating_sub(old.len());
             self.order.retain(|k| k != &request_id);
         }
         self.order.push_back(request_id.clone());
-        self.map.insert(request_id, packet);
+        self.map.insert(request_id, shared);
         self.total_bytes += len;
 
         while self.map.len() > self.max_entries
@@ -334,17 +356,21 @@ impl PacketStore {
         len
     }
 
-    fn get(&self, request_id: &str) -> Option<Vec<u8>> {
+    /// Zero-copy O(1) atomic refcount clone — avoids multi-MB `memcpy` under lock.
+    fn get(&self, request_id: &str) -> Option<Arc<[u8]>> {
         self.map.get(request_id).cloned()
     }
 }
 
-/// Hardened TCP server on a Prefill node serving CRC32/HMAC-verified compressed KV packets.
+/// Hardened TCP server on a Prefill node serving CRC32/HMAC-verified compressed KV packets
+/// with bounded connection concurrency, keep-alive socket reuse, and zero-copy `Arc<[u8]>` reads.
 pub struct KVTransportServer {
     pub host: String,
     pub port: u16,
     auth_token: Option<String>,
-    store: Arc<Mutex<PacketStore>>,
+    store: Arc<RwLock<PacketStore>>,
+    active_conns: Arc<AtomicUsize>,
+    max_conns: usize,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -368,9 +394,12 @@ impl KVTransportServer {
         let local_port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
 
-        let store = Arc::new(Mutex::new(PacketStore::new(max_entries, max_store_bytes)));
+        let store = Arc::new(RwLock::new(PacketStore::new(max_entries, max_store_bytes)));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let max_conns = DEFAULT_MAX_KV_CONNECTIONS;
         let stop = Arc::new(AtomicBool::new(false));
         let store_c = Arc::clone(&store);
+        let active_c = Arc::clone(&active_conns);
         let stop_c = Arc::clone(&stop);
         let auth_c = auth_token.clone();
 
@@ -380,18 +409,29 @@ impl KVTransportServer {
                 while !stop_c.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // DoS guard: reject excess concurrent connections immediately
+                            let cur = active_c.fetch_add(1, Ordering::AcqRel);
+                            if cur >= max_conns {
+                                active_c.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                             let st = Arc::clone(&store_c);
                             let tok = auth_c.clone();
+                            let ac = Arc::clone(&active_c);
+                            let stp = Arc::clone(&stop_c);
                             thread::spawn(move || {
-                                let _ = handle_kv_conn(&mut stream, &st, tok.as_deref());
+                                let _ = handle_kv_conn(&mut stream, &st, tok.as_deref(), &stp);
+                                ac.fetch_sub(1, Ordering::AcqRel);
                             });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2));
+                            // 100 us fast poll (20x lower tail latency than 2 ms sleep)
+                            thread::sleep(Duration::from_micros(100));
                         }
                         Err(_) => break,
                     }
@@ -403,9 +443,19 @@ impl KVTransportServer {
             port: local_port,
             auth_token,
             store,
+            active_conns,
+            max_conns,
             stop,
             handle: Some(handle),
         })
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active_conns.load(Ordering::Relaxed)
+    }
+
+    pub fn max_connections(&self) -> usize {
+        self.max_conns
     }
 
     pub fn put_kv(
@@ -414,13 +464,18 @@ impl KVTransportServer {
         tensors: &BTreeMap<String, TensorData>,
         metadata: Option<&HashMap<String, serde_json::Value>>,
     ) -> StoikovResult<usize> {
+        if !is_valid_request_id(request_id) {
+            return Err(StoikovError::Validation(format!(
+                "invalid KV request_id: '{request_id}'"
+            )));
+        }
         let pkt = encode_kv_packet(
             request_id,
             tensors,
             metadata,
             self.auth_token.as_deref().map(str::as_bytes),
         )?;
-        Ok(self.store.lock().unwrap().put(request_id.to_string(), pkt))
+        Ok(self.store.write().unwrap().put(request_id.to_string(), pkt))
     }
 
     pub fn close(&mut self) {
@@ -439,47 +494,107 @@ impl Drop for KVTransportServer {
 
 fn handle_kv_conn(
     stream: &mut TcpStream,
-    store: &Arc<Mutex<PacketStore>>,
+    store: &Arc<RwLock<PacketStore>>,
     auth_token: Option<&str>,
+    stop: &AtomicBool,
 ) -> std::io::Result<()> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    let req_len = u32::from_le_bytes(len_buf) as usize;
-    if req_len > 4096 {
-        return Ok(());
-    }
-    let mut raw_buf = vec![0u8; req_len];
-    stream.read_exact(&mut raw_buf)?;
-    let raw_req = String::from_utf8_lossy(&raw_buf);
-
-    let req_id = if let Some(expected) = auth_token {
-        let Some((provided, id)) = raw_req.split_once('\0') else {
-            stream.write_all(&0u64.to_le_bytes())?;
-            return Ok(());
-        };
-        let a = provided.as_bytes();
-        let b = expected.as_bytes();
-        if a.len() != b.len() || !bool::from(a.ct_eq(b)) {
-            stream.write_all(&0u64.to_le_bytes())?;
+    // Persistent keep-alive loop: serves multiple sequential KV fetches over one warm TCP socket.
+    while !stop.load(Ordering::Relaxed) {
+        let mut len_buf = [0u8; 4];
+        if let Err(e) = stream.read_exact(&mut len_buf) {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionReset
+            ) {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let req_len = u32::from_le_bytes(len_buf) as usize;
+        if req_len == 0 || req_len > 4096 {
             return Ok(());
         }
-        id
-    } else {
-        raw_req.as_ref()
-    };
+        let mut raw_buf = vec![0u8; req_len];
+        stream.read_exact(&mut raw_buf)?;
+        let raw_req = String::from_utf8_lossy(&raw_buf);
 
-    let pkt_opt = store.lock().unwrap().get(req_id);
-    match pkt_opt {
-        None => stream.write_all(&0u64.to_le_bytes())?,
-        Some(pkt) => {
-            stream.write_all(&(pkt.len() as u64).to_le_bytes())?;
-            stream.write_all(&pkt)?;
+        let req_id: &str = if let Some(expected) = auth_token {
+            if let Some(rest) = raw_req.strip_prefix("H2\0") {
+                // Wire-safe anti-replay HMAC auth: raw token NEVER traverses the network
+                let mut parts = rest.splitn(3, '\0');
+                let Some(ts_str) = parts.next() else {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                };
+                let Some(provided_hex) = parts.next() else {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                };
+                let Some(id) = parts.next() else {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                };
+                let Ok(ts_ms) = ts_str.parse::<i64>() else {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                };
+                if (now_millis() - ts_ms).abs() > KV_AUTH_REPLAY_WINDOW_MS {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                }
+                let Some(expected_hex) = compute_request_hmac(expected.as_bytes(), id, ts_ms)
+                else {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                };
+                let a = provided_hex.as_bytes();
+                let b = expected_hex.as_bytes();
+                if a.len() != b.len() || !bool::from(a.ct_eq(b)) {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                }
+                id
+            } else {
+                // Legacy Python client compatibility: `{token}\0{request_id}`
+                let Some((provided, id)) = raw_req.split_once('\0') else {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                };
+                let a = provided.as_bytes();
+                let b = expected.as_bytes();
+                if a.len() != b.len() || !bool::from(a.ct_eq(b)) {
+                    stream.write_all(&0u64.to_le_bytes())?;
+                    continue;
+                }
+                id
+            }
+        } else {
+            raw_req.as_ref()
+        };
+
+        if !is_valid_request_id(req_id) {
+            stream.write_all(&0u64.to_le_bytes())?;
+            continue;
+        }
+
+        // Shared RwLock::read() + O(1) Arc<[u8]> clone (zero memcpy under lock!)
+        let pkt_opt = store.read().unwrap().get(req_id);
+        match pkt_opt {
+            None => stream.write_all(&0u64.to_le_bytes())?,
+            Some(pkt) => {
+                stream.write_all(&(pkt.len() as u64).to_le_bytes())?;
+                stream.write_all(&pkt)?;
+            }
         }
     }
     Ok(())
 }
 
-/// Decode-node TCP client fetching verified compressed KV packets from a Prefill node.
+/// Decode-node TCP client fetching verified compressed KV packets from a Prefill node
+/// with persistent keep-alive TCP connection reuse and wire-safe anti-replay HMAC auth.
 #[derive(Debug, Clone)]
 pub struct KVTransportClient {
     pub host: String,
@@ -487,6 +602,7 @@ pub struct KVTransportClient {
     pub timeout: Duration,
     pub max_packet_bytes: usize,
     pub auth_token: Option<String>,
+    pooled_conn: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl KVTransportClient {
@@ -497,6 +613,7 @@ impl KVTransportClient {
             timeout: Duration::from_secs(5),
             max_packet_bytes: MAX_KV_PACKET_BYTES,
             auth_token: None,
+            pooled_conn: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -505,17 +622,20 @@ impl KVTransportClient {
         self
     }
 
-    pub fn fetch_kv(&self, request_id: &str) -> StoikovResult<DecodedKvPacket> {
-        let wire_req = match &self.auth_token {
-            Some(tok) => format!("{tok}\0{request_id}"),
-            None => request_id.to_string(),
-        };
-        let req_bytes = wire_req.as_bytes();
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))?;
+    fn connect_fresh(&self) -> std::io::Result<TcpStream> {
+        let stream = TcpStream::connect((self.host.as_str(), self.port))?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
+        Ok(stream)
+    }
 
+    fn exchange_on_stream(
+        &self,
+        stream: &mut TcpStream,
+        req_bytes: &[u8],
+        request_id: &str,
+    ) -> StoikovResult<Vec<u8>> {
         stream.write_all(&(req_bytes.len() as u32).to_le_bytes())?;
         stream.write_all(req_bytes)?;
 
@@ -535,6 +655,46 @@ impl KVTransportClient {
         }
         let mut pkt = vec![0u8; pkt_len];
         stream.read_exact(&mut pkt)?;
+        Ok(pkt)
+    }
+
+    pub fn fetch_kv(&self, request_id: &str) -> StoikovResult<DecodedKvPacket> {
+        if !is_valid_request_id(request_id) {
+            return Err(StoikovError::Validation(format!(
+                "invalid KV request_id: '{request_id}'"
+            )));
+        }
+        let wire_req = match &self.auth_token {
+            Some(tok) => {
+                let ts_ms = now_millis();
+                let mac_hex = compute_request_hmac(tok.as_bytes(), request_id, ts_ms)
+                    .ok_or_else(|| StoikovError::Security("failed to compute HMAC".into()))?;
+                format!("H2\0{ts_ms}\0{mac_hex}\0{request_id}")
+            }
+            None => request_id.to_string(),
+        };
+        let req_bytes = wire_req.as_bytes();
+
+        let mut guard = self.pooled_conn.lock().unwrap();
+        // Fast path: reuse warm keep-alive TCP socket; transparently reconnect once on stale socket.
+        let pkt = if let Some(ref mut stream) = *guard {
+            match self.exchange_on_stream(stream, req_bytes, request_id) {
+                Ok(p) => p,
+                Err(StoikovError::Io(_)) => {
+                    let mut fresh = self.connect_fresh()?;
+                    let p = self.exchange_on_stream(&mut fresh, req_bytes, request_id)?;
+                    *guard = Some(fresh);
+                    p
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let mut fresh = self.connect_fresh()?;
+            let p = self.exchange_on_stream(&mut fresh, req_bytes, request_id)?;
+            *guard = Some(fresh);
+            p
+        };
+
         decode_kv_packet(
             &pkt,
             self.max_packet_bytes,
@@ -652,6 +812,14 @@ mod tests {
         // Wrong auth token rejected
         let bad_client = KVTransportClient::new("127.0.0.1", srv.port).with_auth_token("wrong");
         assert!(bad_client.fetch_kv("req-tcp").is_err());
+
+        // Keep-alive persistent socket reuse across multiple fetches
+        for _ in 0..5 {
+            let again = client.fetch_kv("req-tcp").unwrap();
+            assert_eq!(again.request_id, "req-tcp");
+        }
+        // Reject invalid control characters in request_id
+        assert!(client.fetch_kv("bad\nid").is_err());
         srv.close();
     }
 }

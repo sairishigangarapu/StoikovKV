@@ -1499,9 +1499,12 @@ version = "2.0.0"
 dependencies = [
  "blake2",
  "hex",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2",
  "stoikov-core",
+ "subtle",
  "url",
 ]
 
@@ -1671,6 +1674,7 @@ name = "stoikov-transport"
 version = "2.0.0"
 dependencies = [
  "crc32fast",
+ "hex",
  "hmac",
  "libc",
  "serde",

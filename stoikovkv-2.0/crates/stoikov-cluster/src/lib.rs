@@ -8,13 +8,20 @@
 
 use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use sha2::Sha256;
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use stoikov_core::{StoikovError, StoikovResult};
+use subtle::ConstantTimeEq;
 use url::Url;
+
+type HmacSha256 = Hmac<Sha256>;
+pub const WORKER_AUTH_REPLAY_WINDOW_MS: i64 = 30_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerNode {
@@ -106,6 +113,57 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Computes an anti-replay HMAC-SHA256 tag over `node_id || '\0' || timestamp_ms`
+/// so cluster secrets never travel over the wire in plaintext.
+pub fn compute_worker_auth_tag(
+    secret: &[u8],
+    node_id: &str,
+    timestamp_ms: i64,
+) -> StoikovResult<String> {
+    if secret.is_empty() {
+        return Err(StoikovError::Security(
+            "cluster secret must be non-empty".into(),
+        ));
+    }
+    let mut mac =
+        HmacSha256::new_from_slice(secret).map_err(|e| StoikovError::Security(e.to_string()))?;
+    hmac::Mac::update(&mut mac, node_id.as_bytes());
+    hmac::Mac::update(&mut mac, b"\0");
+    hmac::Mac::update(&mut mac, timestamp_ms.to_string().as_bytes());
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Verifies a worker's anti-replay HMAC-SHA256 tag in constant time within `±30s`.
+pub fn verify_worker_auth_tag(
+    secret: &[u8],
+    node_id: &str,
+    timestamp_ms: i64,
+    provided_hex: &str,
+) -> StoikovResult<()> {
+    let skew = (now_millis() - timestamp_ms).abs();
+    if skew > WORKER_AUTH_REPLAY_WINDOW_MS {
+        return Err(StoikovError::Security(format!(
+            "worker auth timestamp outside anti-replay window ({skew} ms > {WORKER_AUTH_REPLAY_WINDOW_MS} ms)"
+        )));
+    }
+    let expected = compute_worker_auth_tag(secret, node_id, timestamp_ms)?;
+    let a = expected.as_bytes();
+    let b = provided_hex.as_bytes();
+    if a.len() != b.len() || !bool::from(a.ct_eq(b)) {
+        return Err(StoikovError::Security(
+            "worker HMAC-SHA256 authentication failed".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_worker_url(url: &str) -> StoikovResult<String> {
     let cleaned = url.trim().trim_end_matches('/').to_string();
     let parsed = Url::parse(&cleaned)
@@ -166,6 +224,8 @@ pub struct RouterConfig {
     pub max_prefix_entries: usize,
     pub prefix_ttl_s: f64,
     pub max_nodes: usize,
+    /// Optional shared cluster secret for HMAC-SHA256 anti-replay worker authentication.
+    pub cluster_secret: Option<String>,
 }
 
 impl Default for RouterConfig {
@@ -177,6 +237,34 @@ impl Default for RouterConfig {
             max_prefix_entries: 4096,
             prefix_ttl_s: 1800.0,
             max_nodes: 256,
+            cluster_secret: None,
+        }
+    }
+}
+
+struct PrefixEntry {
+    node_id: String,
+    created_ts: f64,
+    last_access_gen: AtomicU64,
+}
+
+#[derive(Default)]
+struct RouterStatsAtomic {
+    total_routes: AtomicU64,
+    sticky_hits: AtomicU64,
+    vram_shed_reroutes: AtomicU64,
+    failover_reroutes: AtomicU64,
+    cold_misses: AtomicU64,
+}
+
+impl RouterStatsAtomic {
+    fn snapshot(&self) -> RouterStats {
+        RouterStats {
+            total_routes: self.total_routes.load(Ordering::Relaxed),
+            sticky_hits: self.sticky_hits.load(Ordering::Relaxed),
+            vram_shed_reroutes: self.vram_shed_reroutes.load(Ordering::Relaxed),
+            failover_reroutes: self.failover_reroutes.load(Ordering::Relaxed),
+            cold_misses: self.cold_misses.load(Ordering::Relaxed),
         }
     }
 }
@@ -184,33 +272,74 @@ impl Default for RouterConfig {
 struct RouterInner {
     cfg: RouterConfig,
     nodes: HashMap<String, WorkerNode>,
-    prefix_table: HashMap<String, (String, f64)>,
-    prefix_lru: VecDeque<String>,
+    prefix_table: HashMap<String, PrefixEntry>,
     node_prefix_counts: HashMap<String, usize>,
-    stats: RouterStats,
 }
 
 #[derive(Clone)]
 pub struct PrefixAwareClusterRouter {
-    inner: Arc<Mutex<RouterInner>>,
+    inner: Arc<RwLock<RouterInner>>,
+    stats: Arc<RouterStatsAtomic>,
+    access_gen: Arc<AtomicU64>,
 }
 
 impl PrefixAwareClusterRouter {
     pub fn new(cfg: RouterConfig) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(RouterInner {
+            inner: Arc::new(RwLock::new(RouterInner {
                 cfg,
                 nodes: HashMap::new(),
                 prefix_table: HashMap::new(),
-                prefix_lru: VecDeque::new(),
                 node_prefix_counts: HashMap::new(),
-                stats: RouterStats::default(),
             })),
+            stats: Arc::new(RouterStatsAtomic::default()),
+            access_gen: Arc::new(AtomicU64::new(1)),
         }
     }
 
     pub fn with_defaults() -> Self {
         Self::new(RouterConfig::default())
+    }
+
+    /// Registers a worker with anti-replay HMAC-SHA256 verification when `cluster_secret` is configured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_node_authenticated(
+        &self,
+        node_id: &str,
+        url: &str,
+        role: &str,
+        gpu_name: &str,
+        vram_util: f64,
+        queue_depth: usize,
+        timestamp_ms: i64,
+        auth_tag_hex: &str,
+    ) -> StoikovResult<WorkerNode> {
+        {
+            let inner = self.inner.read().unwrap();
+            if let Some(ref secret) = inner.cfg.cluster_secret {
+                verify_worker_auth_tag(secret.as_bytes(), node_id, timestamp_ms, auth_tag_hex)?;
+            }
+        }
+        self.register_node(node_id, url, role, gpu_name, vram_util, queue_depth)
+    }
+
+    /// Updates a worker's heartbeat with anti-replay HMAC-SHA256 verification when `cluster_secret` is configured.
+    pub fn heartbeat_authenticated(
+        &self,
+        node_id: &str,
+        vram_util: f64,
+        queue_depth: usize,
+        healthy: bool,
+        timestamp_ms: i64,
+        auth_tag_hex: &str,
+    ) -> StoikovResult<WorkerNode> {
+        {
+            let inner = self.inner.read().unwrap();
+            if let Some(ref secret) = inner.cfg.cluster_secret {
+                verify_worker_auth_tag(secret.as_bytes(), node_id, timestamp_ms, auth_tag_hex)?;
+            }
+        }
+        self.heartbeat(node_id, vram_util, queue_depth, healthy)
     }
 
     pub fn register_node(
@@ -235,7 +364,7 @@ impl PrefixAwareClusterRouter {
         let safe_vram = vram_util.clamp(0.0, 1.0);
         let now = now_secs();
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         if !inner.nodes.contains_key(node_id) && inner.nodes.len() >= inner.cfg.max_nodes {
             let ttl2 = 2.0 * inner.cfg.heartbeat_ttl_s;
             let stale: Vec<String> = inner
@@ -272,7 +401,7 @@ impl PrefixAwareClusterRouter {
     }
 
     pub fn deregister_node(&self, node_id: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         inner.node_prefix_counts.remove(node_id);
         inner.nodes.remove(node_id).is_some()
     }
@@ -289,7 +418,7 @@ impl PrefixAwareClusterRouter {
         }
         let safe_vram = vram_util.clamp(0.0, 1.0);
         let now = now_secs();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let node = inner.nodes.get_mut(node_id).ok_or_else(|| {
             StoikovError::NotFound(format!("unknown worker node_id: '{node_id}'"))
         })?;
@@ -320,38 +449,67 @@ impl PrefixAwareClusterRouter {
                 &role_owned
             }
         };
-        let mut inner = self.inner.lock().unwrap();
-        inner.stats.total_routes += 1;
+        self.stats.total_routes.fetch_add(1, Ordering::Relaxed);
 
-        // Fast path: check sticky prefix hit BEFORE scanning/cloning all nodes.
-        // If the sticky owner is alive, eligible for `role_norm`, and not under pressure,
-        // it is guaranteed to be the chosen worker (identical semantics, zero node-table clones).
-        let mut reason = "cold_least_loaded";
-        let mut expired_sticky = false;
-        if let Some((owner_id, ts)) = inner.prefix_table.get(&phash) {
-            let within_ttl = (now - *ts) <= inner.cfg.prefix_ttl_s;
-            if within_ttl {
-                if let Some(owner) = inner.nodes.get(owner_id) {
-                    if is_eligible(owner, role_norm, now, inner.cfg.heartbeat_ttl_s) {
-                        if !is_under_pressure(owner, &inner.cfg) {
-                            let decision = RouteDecision {
+        // Lock-free-stats + shared RwLock::read() O(1) sticky hit fast path!
+        // Unlimited concurrent readers can route sticky hits in parallel with zero write-lock contention
+        // and zero O(N) VecDeque::retain scans.
+        {
+            let inner = self.inner.read().unwrap();
+            if let Some(entry) = inner.prefix_table.get(&phash) {
+                if (now - entry.created_ts) <= inner.cfg.prefix_ttl_s {
+                    if let Some(owner) = inner.nodes.get(&entry.node_id) {
+                        if is_eligible(owner, role_norm, now, inner.cfg.heartbeat_ttl_s)
+                            && !is_under_pressure(owner, &inner.cfg)
+                        {
+                            let gen = self.access_gen.fetch_add(1, Ordering::Relaxed);
+                            entry.last_access_gen.store(gen, Ordering::Relaxed);
+                            self.stats.sticky_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(RouteDecision {
                                 node_id: owner.node_id.clone(),
                                 url: owner.url.clone(),
-                                prefix_hash: phash.clone(),
+                                prefix_hash: phash,
                                 cache_affinity_hit: true,
                                 reason: "sticky_prefix_hit".to_string(),
                                 vram_util: owner.vram_util,
                                 queue_depth: owner.queue_depth,
-                            };
-                            touch_lru(&mut inner.prefix_lru, &phash);
-                            inner.stats.sticky_hits += 1;
-                            return Ok(decision);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Slow path (cold miss / pressure shed / failover): acquire write lock.
+        let mut inner = self.inner.write().unwrap();
+        let mut reason = "cold_least_loaded";
+        let mut expired_sticky = false;
+        if let Some(entry) = inner.prefix_table.get(&phash) {
+            let within_ttl = (now - entry.created_ts) <= inner.cfg.prefix_ttl_s;
+            if within_ttl {
+                if let Some(owner) = inner.nodes.get(&entry.node_id) {
+                    if is_eligible(owner, role_norm, now, inner.cfg.heartbeat_ttl_s) {
+                        if !is_under_pressure(owner, &inner.cfg) {
+                            let gen = self.access_gen.fetch_add(1, Ordering::Relaxed);
+                            entry.last_access_gen.store(gen, Ordering::Relaxed);
+                            self.stats.sticky_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(RouteDecision {
+                                node_id: owner.node_id.clone(),
+                                url: owner.url.clone(),
+                                prefix_hash: phash,
+                                cache_affinity_hit: true,
+                                reason: "sticky_prefix_hit".to_string(),
+                                vram_util: owner.vram_util,
+                                queue_depth: owner.queue_depth,
+                            });
                         }
                         reason = "vram_pressure_shed";
-                        inner.stats.vram_shed_reroutes += 1;
+                        self.stats
+                            .vram_shed_reroutes
+                            .fetch_add(1, Ordering::Relaxed);
                     } else {
                         reason = "unhealthy_owner_failover";
-                        inner.stats.failover_reroutes += 1;
+                        self.stats.failover_reroutes.fetch_add(1, Ordering::Relaxed);
                     }
                 } else {
                     expired_sticky = true;
@@ -360,17 +518,16 @@ impl PrefixAwareClusterRouter {
                 expired_sticky = true;
             }
         } else {
-            inner.stats.cold_misses += 1;
+            self.stats.cold_misses.fetch_add(1, Ordering::Relaxed);
         }
 
         if expired_sticky {
-            if let Some((old_nid, _)) = inner.prefix_table.remove(&phash) {
-                if let Some(c) = inner.node_prefix_counts.get_mut(&old_nid) {
+            if let Some(old_entry) = inner.prefix_table.remove(&phash) {
+                if let Some(c) = inner.node_prefix_counts.get_mut(&old_entry.node_id) {
                     *c = c.saturating_sub(1);
                 }
             }
-            inner.prefix_lru.retain(|k| k != &phash);
-            inner.stats.cold_misses += 1;
+            self.stats.cold_misses.fetch_add(1, Ordering::Relaxed);
         }
 
         // Cold miss / failover / pressure shed: scan references with zero node cloning until chosen.
@@ -410,7 +567,8 @@ impl PrefixAwareClusterRouter {
         let chosen_vram = chosen_ref.vram_util;
         let chosen_q = chosen_ref.queue_depth;
 
-        record_affinity(&mut inner, &phash, &chosen_id, now);
+        let gen = self.access_gen.fetch_add(1, Ordering::Relaxed);
+        record_affinity(&mut inner, &phash, &chosen_id, now, gen);
         Ok(RouteDecision {
             node_id: chosen_id,
             url: chosen_url,
@@ -424,7 +582,7 @@ impl PrefixAwareClusterRouter {
 
     pub fn topology(&self) -> ClusterTopology {
         let now = now_secs();
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let mut nodes_out = Vec::with_capacity(inner.nodes.len());
         for n in inner.nodes.values() {
             let mut copy = n.clone();
@@ -432,12 +590,13 @@ impl PrefixAwareClusterRouter {
             let alive = is_eligible(n, "both", now, inner.cfg.heartbeat_ttl_s);
             nodes_out.push(TopologyNodeView { node: copy, alive });
         }
-        let total = inner.stats.total_routes.max(1) as f64;
+        let stats = self.stats.snapshot();
+        let total = stats.total_routes.max(1) as f64;
         ClusterTopology {
             nodes: nodes_out,
             prefix_table_size: inner.prefix_table.len(),
-            stats: inner.stats.clone(),
-            sticky_hit_rate: ((inner.stats.sticky_hits as f64 / total) * 10000.0).round() / 10000.0,
+            sticky_hit_rate: ((stats.sticky_hits as f64 / total) * 10000.0).round() / 10000.0,
+            stats,
         }
     }
 }
@@ -476,18 +635,10 @@ fn load_score(node: &WorkerNode, prefix_hash: &str, max_queue_depth: usize) -> (
     (bucket, rendezvous_tiebreak(prefix_hash, &node.node_id))
 }
 
-#[inline]
-fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
-    if lru.back().map(|s| s.as_str()) == Some(key) {
-        return;
-    }
-    lru.retain(|k| k != key);
-    lru.push_back(key.to_string());
-}
-
-fn record_affinity(inner: &mut RouterInner, phash: &str, node_id: &str, now: f64) {
-    if let Some((old_nid, _)) = inner.prefix_table.get(phash).cloned() {
-        if old_nid != node_id {
+fn record_affinity(inner: &mut RouterInner, phash: &str, node_id: &str, now: f64, gen: u64) {
+    if let Some(old_entry) = inner.prefix_table.get(phash) {
+        if old_entry.node_id != node_id {
+            let old_nid = old_entry.node_id.clone();
             if let Some(c) = inner.node_prefix_counts.get_mut(&old_nid) {
                 *c = c.saturating_sub(1);
             }
@@ -502,15 +653,25 @@ fn record_affinity(inner: &mut RouterInner, phash: &str, node_id: &str, now: f64
             .entry(node_id.to_string())
             .or_insert(0) += 1;
     }
-    inner
-        .prefix_table
-        .insert(phash.to_string(), (node_id.to_string(), now));
-    touch_lru(&mut inner.prefix_lru, phash);
+    inner.prefix_table.insert(
+        phash.to_string(),
+        PrefixEntry {
+            node_id: node_id.to_string(),
+            created_ts: now,
+            last_access_gen: AtomicU64::new(gen),
+        },
+    );
 
+    // O(1) fast path on sticky hits; only scan for least-recently-used key when table exceeds cap.
     while inner.prefix_table.len() > inner.cfg.max_prefix_entries {
-        if let Some(ev_key) = inner.prefix_lru.pop_front() {
-            if let Some((ev_nid, _)) = inner.prefix_table.remove(&ev_key) {
-                if let Some(c) = inner.node_prefix_counts.get_mut(&ev_nid) {
+        let lru_key = inner
+            .prefix_table
+            .iter()
+            .min_by_key(|(_, e)| e.last_access_gen.load(Ordering::Relaxed))
+            .map(|(k, _)| k.clone());
+        if let Some(ev_key) = lru_key {
+            if let Some(ev_entry) = inner.prefix_table.remove(&ev_key) {
+                if let Some(c) = inner.node_prefix_counts.get_mut(&ev_entry.node_id) {
                     *c = c.saturating_sub(1);
                 }
             }
@@ -573,5 +734,64 @@ mod tests {
         assert!(!d3.cache_affinity_hit);
         assert_eq!(d3.reason, "vram_pressure_shed");
         assert_ne!(d3.node_id, d1.node_id);
+    }
+
+    #[test]
+    fn authenticated_worker_hmac_antireplay_and_concurrent_read_routing() {
+        let secret = "cluster-super-secret-key";
+        let router = PrefixAwareClusterRouter::new(RouterConfig {
+            cluster_secret: Some(secret.into()),
+            ..RouterConfig::default()
+        });
+        let ts = now_millis();
+        let tag = compute_worker_auth_tag(secret.as_bytes(), "gpu-auth-1", ts).unwrap();
+
+        // Valid authenticated registration succeeds
+        router
+            .register_node_authenticated(
+                "gpu-auth-1",
+                "http://127.0.0.1:8101",
+                "both",
+                "RTX4060",
+                0.15,
+                0,
+                ts,
+                &tag,
+            )
+            .unwrap();
+
+        // Forged tag rejected
+        assert!(router
+            .heartbeat_authenticated("gpu-auth-1", 0.2, 1, true, ts, "deadbeef")
+            .is_err());
+
+        // Expired replay timestamp (> 30s old) rejected even with valid HMAC
+        let stale_ts = ts - (WORKER_AUTH_REPLAY_WINDOW_MS + 5_000);
+        let stale_tag = compute_worker_auth_tag(secret.as_bytes(), "gpu-auth-1", stale_ts).unwrap();
+        assert!(router
+            .heartbeat_authenticated("gpu-auth-1", 0.2, 1, true, stale_ts, &stale_tag)
+            .is_err());
+
+        // Prime sticky entry and verify concurrent multi-threaded read-lock routing
+        let first = router
+            .route_str("concurrent shared prefix", "both")
+            .unwrap();
+        assert!(!first.cache_affinity_hit);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let r = router.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let dec = r.route_str("concurrent shared prefix", "both").unwrap();
+                    assert!(dec.cache_affinity_hit);
+                    assert_eq!(dec.node_id, "gpu-auth-1");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let topo = router.topology();
+        assert_eq!(topo.stats.sticky_hits, 1600);
     }
 }
