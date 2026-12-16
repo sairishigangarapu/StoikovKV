@@ -48,9 +48,23 @@ class ResourceSnapshot:
 
 
 _MB = 1024 * 1024
+_PROC = psutil.Process(os.getpid()) if psutil is not None else None
+_SNAP_LOCK = __import__("threading").Lock()
+_SNAP_CACHE: Optional[tuple] = None
+_SNAP_TTL_S: float = 1.0
 
 
-def snapshot(disk_path: Optional[str] = None) -> ResourceSnapshot:
+def snapshot(disk_path: Optional[str] = None, force_refresh: bool = False) -> ResourceSnapshot:
+    global _SNAP_CACHE
+    import time
+
+    now = time.monotonic()
+    key = disk_path or "/"
+    if not force_refresh:
+        with _SNAP_LOCK:
+            if _SNAP_CACHE is not None and _SNAP_CACHE[0] == key and (now - _SNAP_CACHE[1]) < _SNAP_TTL_S:
+                return _SNAP_CACHE[2]
+
     snap = ResourceSnapshot()
 
     if torch is not None and torch.cuda.is_available():
@@ -76,14 +90,15 @@ def snapshot(disk_path: Optional[str] = None) -> ResourceSnapshot:
         except Exception:
             pass
         try:
-            proc = psutil.Process(os.getpid())
-            snap.process_rss_mb = proc.memory_info().rss / _MB
+            if _PROC is not None:
+                snap.process_rss_mb = _PROC.memory_info().rss / _MB
         except Exception:
             pass
         try:
-            target = disk_path or "/"
-            snap.disk_used_percent = float(psutil.disk_usage(target).percent)
+            snap.disk_used_percent = float(psutil.disk_usage(key).percent)
         except Exception:
             pass
 
+    with _SNAP_LOCK:
+        _SNAP_CACHE = (key, now, snap)
     return snap

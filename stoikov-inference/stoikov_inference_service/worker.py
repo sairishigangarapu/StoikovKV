@@ -197,10 +197,10 @@ class InferenceWorker:
                     self._active = None
 
     def _build_engine_kwargs(self, request: InferenceRequest, shrink: float = 1.0) -> Dict[str, Any]:
-        from stoikov_shared.contracts.inference import InferenceRole
+        from stoikov_kv._security import sanitize_chat_content
 
         if request.messages:
-            parts = [f"{m.role}: {m.content}" for m in request.messages]
+            parts = [f"{m.role}: {sanitize_chat_content(m.content)}" for m in request.messages]
             parts.append("assistant:")
             prompt = "\n".join(parts)
         else:
@@ -249,6 +249,17 @@ class InferenceWorker:
                 latency_ms = (time.monotonic() - t0) * 1000.0
                 with self._stats_lock:
                     self.latencies.append(latency_ms)
+                if self.recovery.state in {
+                    RecoveryState.RECOVERING,
+                    RecoveryState.DEGRADED,
+                    RecoveryState.RESOURCE_PRESSURE,
+                    RecoveryState.FALLBACK_ACTIVE,
+                }:
+                    self.recovery.transition(
+                        RecoveryState.HEALTHY,
+                        trigger="inference_succeeded",
+                        recovery_outcome="restored_healthy",
+                    )
                 return InferenceResponse(
                     request_id=request.request_id,
                     model_id=str(result.get("model_id") or self.runtime.config.model_name),
@@ -270,7 +281,7 @@ class InferenceWorker:
                         request_id=request.request_id,
                         model_id=self.runtime.config.model_name,
                         text="",
-                        error=f"inference_error: {exc}",
+                        error="inference_error",
                         degraded=True,
                     )
 
@@ -312,7 +323,7 @@ class InferenceWorker:
             request_id=request.request_id,
             model_id=self.runtime.config.model_name,
             text="",
-            error=f"oom_after_{retry_limit}_retries: {last_error}",
+            error=f"oom_after_{retry_limit}_retries",
             degraded=True,
             fallback_used=True,
         )
@@ -331,10 +342,12 @@ class InferenceWorker:
 
     # -- telemetry ---------------------------------------------------------
     def metrics(self) -> Dict[str, Any]:
+        import math
+
         with self._stats_lock:
             lat = sorted(self.latencies)
             avg = sum(lat) / len(lat) if lat else 0.0
-            p99 = lat[int(len(lat) * 0.99) - 1] if lat else 0.0
+            p99 = lat[min(len(lat) - 1, max(0, math.ceil(len(lat) * 0.99) - 1))] if lat else 0.0
             total = self.requests_total
             failed = self.requests_failed
             cancelled = self.requests_cancelled

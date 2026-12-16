@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stoikov-kv"
-version = "0.3.2"
+version = "0.3.4"
 description = "StoikovKV: Hybrid per-head KV-cache routing, write-time subspace probing, ElasticNet sparse coding, and Matryoshka speculative decoding"
 readme = "README.md"
 requires-python = ">=3.10"

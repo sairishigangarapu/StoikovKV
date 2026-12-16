@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import os
 import platform
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
@@ -76,10 +77,36 @@ class GPUHardwareProfile:
     triton_supported: bool
 
 
+_CACHE_LOCK = threading.Lock()
 _ACTIVE_BACKEND_PROBED = False
 _ACTIVE_TRITON_BACKEND: Optional[str] = None
 _PROFILE_CACHE: Dict[Tuple[str, int], GPUHardwareProfile] = {}
 _CFG_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_SPLIT_K_SCRATCH: Dict[Tuple[str, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_split_k_scratch(
+    device: torch.device, bsz: int, h_q: int, eff_splits: int, head_dim: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lazily allocates and reuses per-device Split-K scratch buffers (eliminates ~84 CUDA allocs/token)."""
+    key = (device.type, int(device.index or 0))
+    need_o = bsz * h_q * eff_splits * head_dim
+    need_ml = bsz * h_q * eff_splits
+    with _CACHE_LOCK:
+        entry = _SPLIT_K_SCRATCH.get(key)
+        if entry is None or entry[0].numel() < need_o or entry[1].numel() < need_ml:
+            cap_o = max(need_o, int(entry[0].numel()) if entry is not None else 0)
+            cap_ml = max(need_ml, int(entry[1].numel()) if entry is not None else 0)
+            buf_o = torch.empty((cap_o,), device=device, dtype=torch.float32)
+            buf_m = torch.empty((cap_ml,), device=device, dtype=torch.float32)
+            buf_l = torch.empty((cap_ml,), device=device, dtype=torch.float32)
+            entry = (buf_o, buf_m, buf_l)
+            _SPLIT_K_SCRATCH[key] = entry
+    return (
+        entry[0][:need_o].view(bsz, h_q, eff_splits, head_dim),
+        entry[1][:need_ml].view(bsz, h_q, eff_splits),
+        entry[2][:need_ml].view(bsz, h_q, eff_splits),
+    )
 
 
 def _next_pow2(n: int) -> int:
@@ -91,11 +118,13 @@ def _get_active_triton_backend() -> Optional[str]:
     if not HAS_TRITON:
         return None
     if not _ACTIVE_BACKEND_PROBED:
-        try:
-            _ACTIVE_TRITON_BACKEND = getattr(triton.runtime.driver.active.get_current_target(), "backend", None)
-        except Exception:
-            _ACTIVE_TRITON_BACKEND = None
-        _ACTIVE_BACKEND_PROBED = True
+        with _CACHE_LOCK:
+            if not _ACTIVE_BACKEND_PROBED:
+                try:
+                    _ACTIVE_TRITON_BACKEND = getattr(triton.runtime.driver.active.get_current_target(), "backend", None)
+                except Exception:
+                    _ACTIVE_TRITON_BACKEND = None
+                _ACTIVE_BACKEND_PROBED = True
     return _ACTIVE_TRITON_BACKEND
 
 
@@ -504,7 +533,9 @@ if HAS_TRITON:
         HAS_K_SCALE: tl.constexpr, HAS_V_SCALE: tl.constexpr,
         APPLY_ROPE: tl.constexpr, HAS_LOCAL: tl.constexpr, CONTIG_DICT: tl.constexpr,
         SPLIT_K: tl.constexpr,
-        HAS_MLA_PE: tl.constexpr, HAS_SOFTCAP: tl.constexpr, HAS_WINDOW: tl.constexpr,
+        HAS_MLA_PE: tl.constexpr, HAS_LOCAL_MLA_PE: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr, HAS_WINDOW: tl.constexpr,
+        USE_BF16_DOT: tl.constexpr,
         EVICT_SHARED: tl.constexpr, EVICT_STREAM: tl.constexpr,
     ):
         """
@@ -528,8 +559,9 @@ if HAS_TRITON:
         mask_gh = mask_g[:, None] & mask_h[None, :]
 
         q_base = q_ptr + b_idx * stride_qb + hq_indices[:, None] * stride_qh
-        q_lo = tl.load(q_base + offs_h[None, :] * stride_qd, mask=mask_gh, other=0.0).to(tl.float16)
-        q_hi = tl.load(q_base + (offs_h[None, :] + half_dim) * stride_qd, mask=mask_gh, other=0.0).to(tl.float16)
+        dot_dt = tl.bfloat16 if USE_BF16_DOT else tl.float16
+        q_lo = tl.load(q_base + offs_h[None, :] * stride_qd, mask=mask_gh, other=0.0).to(dot_dt)
+        q_hi = tl.load(q_base + (offs_h[None, :] + half_dim) * stride_qd, mask=mask_gh, other=0.0).to(dot_dt)
 
         if HAS_MLA_PE:
             offs_pe = tl.arange(0, BLOCK_PE)
@@ -539,7 +571,7 @@ if HAS_TRITON:
                 q_pe_ptr + b_idx * stride_qpeb + hq_indices[:, None] * stride_qpeh + offs_pe[None, :] * stride_qped,
                 mask=mask_gpe,
                 other=0.0,
-            ).to(tl.float16)
+            ).to(dot_dt)
             k_pe_head = k_pe_ptr + b_idx * stride_kpeb + hkv_idx * stride_kpeh
 
         m_i = tl.full([GQA_PAD], -1.0e30, dtype=tl.float32)
@@ -597,10 +629,10 @@ if HAS_TRITON:
                 k_hi_r = k_hi * rc + k_lo * rs
                 k_lo, k_hi = k_lo_r, k_hi_r
 
-            # [GQA_PAD, BLOCK_HALF] @ [BLOCK_HALF, BLOCK_N] -> [GQA_PAD, BLOCK_N] on FP16 Tensor Cores (FP32 accum)
+            # [GQA_PAD, BLOCK_HALF] @ [BLOCK_HALF, BLOCK_N] -> [GQA_PAD, BLOCK_N] on FP16/BF16 Tensor Cores (FP32 accum)
             qk_raw = (
-                tl.dot(q_lo, tl.trans(k_lo.to(tl.float16)), out_dtype=tl.float32)
-                + tl.dot(q_hi, tl.trans(k_hi.to(tl.float16)), out_dtype=tl.float32)
+                tl.dot(q_lo, tl.trans(k_lo.to(dot_dt)), out_dtype=tl.float32)
+                + tl.dot(q_hi, tl.trans(k_hi.to(dot_dt)), out_dtype=tl.float32)
             )
             if HAS_MLA_PE:
                 k_pe_tile = tl.load(
@@ -608,7 +640,7 @@ if HAS_TRITON:
                     mask=mask_t[:, None] & mask_pe[None, :],
                     other=0.0,
                     eviction_policy=EVICT_STREAM,
-                ).to(tl.float16)
+                ).to(dot_dt)
                 qk_raw = qk_raw + tl.dot(q_pe, tl.trans(k_pe_tile), out_dtype=tl.float32)
             qk = qk_raw * sm_scale
             if HAS_SOFTCAP:
@@ -640,9 +672,9 @@ if HAS_TRITON:
                 v_lo = v_lo * vsc[:, None]
                 v_hi = v_hi * vsc[:, None]
 
-            p_f16 = p.to(tl.float16)
-            acc_lo = acc_lo * alpha[:, None] + tl.dot(p_f16, v_lo.to(tl.float16), out_dtype=tl.float32)
-            acc_hi = acc_hi * alpha[:, None] + tl.dot(p_f16, v_hi.to(tl.float16), out_dtype=tl.float32)
+            p_dt = p.to(dot_dt)
+            acc_lo = acc_lo * alpha[:, None] + tl.dot(p_dt, v_lo.to(dot_dt), out_dtype=tl.float32)
+            acc_hi = acc_hi * alpha[:, None] + tl.dot(p_dt, v_hi.to(dot_dt), out_dtype=tl.float32)
             m_i = m_new
 
         # Pass 2: Optional uncompressed local FP16 sliding window in [loc_start, loc_end)
@@ -658,20 +690,20 @@ if HAS_TRITON:
                 mask_l = offs_l < loc_end
                 mask_lh = mask_l[:, None] & mask_h[None, :]
                 lk_base = lk_head + offs_l[:, None] * stride_lkt
-                lk_lo = tl.load(lk_base + offs_h[None, :] * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
-                lk_hi = tl.load(lk_base + (offs_h[None, :] + half_dim) * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
+                lk_lo = tl.load(lk_base + offs_h[None, :] * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(dot_dt)
+                lk_hi = tl.load(lk_base + (offs_h[None, :] + half_dim) * stride_lkd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(dot_dt)
 
                 qk_raw = (
                     tl.dot(q_lo, tl.trans(lk_lo), out_dtype=tl.float32)
                     + tl.dot(q_hi, tl.trans(lk_hi), out_dtype=tl.float32)
                 )
-                if HAS_MLA_PE:
+                if HAS_LOCAL_MLA_PE:
                     lk_pe_tile = tl.load(
                         lk_pe_head + offs_l[:, None] * stride_lkpet + offs_pe[None, :] * stride_lkped,
                         mask=mask_l[:, None] & mask_pe[None, :],
                         other=0.0,
                         eviction_policy=EVICT_STREAM,
-                    ).to(tl.float16)
+                    ).to(dot_dt)
                     qk_raw = qk_raw + tl.dot(q_pe, tl.trans(lk_pe_tile), out_dtype=tl.float32)
                 qk = qk_raw * sm_scale
                 if HAS_SOFTCAP:
@@ -686,11 +718,11 @@ if HAS_TRITON:
                 l_i = l_i * alpha + tl.sum(p, axis=1)
 
                 lv_base = lv_head + offs_l[:, None] * stride_lvt
-                lv_lo = tl.load(lv_base + offs_h[None, :] * stride_lvd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
-                lv_hi = tl.load(lv_base + (offs_h[None, :] + half_dim) * stride_lvd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(tl.float16)
-                p_f16 = p.to(tl.float16)
-                acc_lo = acc_lo * alpha[:, None] + tl.dot(p_f16, lv_lo, out_dtype=tl.float32)
-                acc_hi = acc_hi * alpha[:, None] + tl.dot(p_f16, lv_hi, out_dtype=tl.float32)
+                lv_lo = tl.load(lv_base + offs_h[None, :] * stride_lvd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(dot_dt)
+                lv_hi = tl.load(lv_base + (offs_h[None, :] + half_dim) * stride_lvd, mask=mask_lh, other=0.0, eviction_policy=EVICT_STREAM).to(dot_dt)
+                p_dt = p.to(dot_dt)
+                acc_lo = acc_lo * alpha[:, None] + tl.dot(p_dt, lv_lo, out_dtype=tl.float32)
+                acc_hi = acc_hi * alpha[:, None] + tl.dot(p_dt, lv_hi, out_dtype=tl.float32)
                 m_i = m_new
 
         out_base = out_ptr + b_idx * stride_ob + hq_indices[:, None] * stride_oh + pid_split * stride_os
@@ -1019,7 +1051,18 @@ def triton_fused_lexico_sdpa(
         or (int(rope_cos.shape[0]) >= t_hist and int(rope_cos.shape[1]) >= half_dim
             and int(rope_sin.shape[0]) >= t_hist and int(rope_sin.shape[1]) >= half_dim)
     )
-    if not can_use_triton(q) or head_dim % 2 != 0 or m == 0 or n_atoms == 0 or not rope_bounds_ok:
+    all_same_dev = (
+        k_idx.device == q.device
+        and k_raw.device == q.device
+        and v_idx.device == q.device
+        and v_raw.device == q.device
+        and d_layer_t.device == q.device
+        and (local_k is None or local_k.device == q.device)
+        and (local_v is None or local_v.device == q.device)
+        and (rope_cos is None or rope_cos.device == q.device)
+        and (rope_sin is None or rope_sin.device == q.device)
+    )
+    if not all_same_dev or not can_use_triton(q) or head_dim % 2 != 0 or m == 0 or n_atoms == 0 or not rope_bounds_ok:
         k_full, v_full = triton_fused_kv_lexico_materialize(
             k_idx, k_raw, k_sc, v_idx, v_raw, v_sc, d_layer_t,
             local_k=local_k, local_v=local_v, active_atoms=m,
@@ -1105,9 +1148,7 @@ def triton_fused_lexico_sdpa(
     use_split_k = eff_splits > 1
 
     if use_split_k:
-        part_o = torch.empty((bsz, h_q, eff_splits, head_dim), device=q.device, dtype=torch.float32)
-        part_m = torch.empty((bsz, h_q, eff_splits), device=q.device, dtype=torch.float32)
-        part_l = torch.empty((bsz, h_q, eff_splits), device=q.device, dtype=torch.float32)
+        part_o, part_m, part_l = _get_split_k_scratch(q.device, bsz, h_q, eff_splits, head_dim)
         stage1_out = part_o
         s1_strides = part_o.stride()
         ml_strides = part_m.stride()
@@ -1117,6 +1158,9 @@ def triton_fused_lexico_sdpa(
         stage1_out = out_3d.unsqueeze(2)  # [B, H_q, 1, D] zero-copy view
         s1_strides = stage1_out.stride()
         ml_strides = (0, 0, 0)
+
+    has_local_mla_pe = bool(has_mla_pe and has_local and local_k_pe is not None)
+    use_bf16_dot = bool(q.dtype == torch.bfloat16)
 
     _fused_lexico_sdpa_kernel[(bsz * h_kv, eff_splits)](
         q_3d, k_idx, k_raw, k_sc_3d, v_idx, v_raw, v_sc_3d,
@@ -1138,7 +1182,9 @@ def triton_fused_lexico_sdpa(
         HAS_K_SCALE=has_k_sc, HAS_V_SCALE=has_v_sc,
         APPLY_ROPE=apply_rope, HAS_LOCAL=has_local, CONTIG_DICT=contig_dict,
         SPLIT_K=use_split_k,
-        HAS_MLA_PE=has_mla_pe, HAS_SOFTCAP=has_softcap, HAS_WINDOW=has_window,
+        HAS_MLA_PE=has_mla_pe, HAS_LOCAL_MLA_PE=has_local_mla_pe,
+        HAS_SOFTCAP=has_softcap, HAS_WINDOW=has_window,
+        USE_BF16_DOT=use_bf16_dot,
         EVICT_SHARED=cfg["evict_shared"], EVICT_STREAM=cfg["evict_stream"], **cfg["launch_kwargs"],
     )
 
@@ -1194,7 +1240,7 @@ class CUDAGraphDecodeRunner:
         self._graph = g
         self._captured = True
 
-    def run(self, x: torch.Tensor) -> torch.Tensor:
+    def run(self, x: torch.Tensor, *, clone_output: bool = False) -> torch.Tensor:
         if (
             not self._captured
             or self._graph is None
@@ -1207,4 +1253,4 @@ class CUDAGraphDecodeRunner:
             return self._fn(x)
         self._static_in.copy_(x)
         self._graph.replay()
-        return self._static_out
+        return self._static_out.clone() if clone_output else self._static_out

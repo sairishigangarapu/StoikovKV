@@ -337,3 +337,133 @@ Executed sequentially on **`NVIDIA GeForce RTX 4060 Laptop GPU` (`8 GB` VRAM, `C
 - **`bench_cache_ablation.py` (`2,000`-tok Multi-Turn `API_PORT = 8443` + CSS Shift):** `StoikovKV Hybrid` (`19.8%` KV, `+Dict 20.4%`): **`100.0%`** Needle, `0.9824` CSS CosSim, **`54.2%`** Turn-2 H2O Freshness (vs SnapKV `50.0%`, Lexico `50.0%`, KIVI-2bit `0.0%`); Matryoshka `m ∈ {2,4,8,12}`: `1.0000` accept (`4.00/4`).
 - **`bench_hikvp_atlas.py` (`2K → 32K`):** Flat **`258.0 KiB`** GPU LRU cache (`0.79%` GPU/CPU ratio at `32K` tokens), **`100.0%`** recall, **`100.0%`** hit rate, `0` Draft PCIe transfers; `AtlasMemoryBank` KG2KV (`64` triples) build `71.39 ms`, 5-step RectAttn `203.31 ms`.
 - **`audit_speculative_distribution.py` (`10,000` draws, Real `Qwen2.5-1.5B`, $T=1.0$):** Analytical marginal error `0.0e+00`–`4.4e-17`; `m=4` $\alpha=0.9733$ ($\text{TVD}=0.0100 < \text{iid } 0.0128$, $p=0.4994$); `m=8` $\alpha=0.9914$ ($\text{TVD}=0.0110$, $p=0.6838$).
+
+---
+
+## 11. Dec 8, 2026 Full Verbose Benchmark, Kernel & Systems Hardening Audit (`v0.3.3`)
+
+Executed sequentially with exclusive GPU access on **`NVIDIA GeForce RTX 4060 Laptop GPU` (`8 GB` VRAM, `CUDA 13.0`, `sm_89`)** after the full-stack `v0.3.3` hardening and speed upgrade (tiled `512`-tok pre-RoPE rarity probing, `O(N)` `max_pool1d` H2O dilation, Woodbury dual `[d × d]` FP64 ridge solve, zero-alloc Split-K scratch reuse, BF16 Tensor Core dispatch, `SKV2` HMAC-SHA256 single-allocation KV transport, O(1) `ClusterRouter.topology()`, single-pass OTel WAL snapshots, and **`109/109` passing tests** + **`6/6` (100%)** semantic mutation kill score).
+
+### 11.1 Real `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4, 100% CUDA GPU, `bench_poc_7b_and_inkling.py`)
+
+| Policy (`Qwen2.5-7B-Instruct` NF4) | NIAH (`Early/Mid/Late`) | LongNeedle | Decode (`tok/s`) | Latency (`ms/tok`) | Physical KV (`MB`) | KV Savings |
+|---|---|---|---:|---:|---:|---:|
+| **Full FP16** | **3/3 (100.0%)** | `True` | `38.01` | `26.31` | `168.16 MB` | `0.0%` |
+| **Standalone H2O** | `1/3` (`33.3%`) | `False` | `21.16` | `47.26` | `28.71 MB` | `82.9%` |
+| **Standalone Lexico** | `2/3` (`66.7%`) | `True` | `32.89` | `30.40` | `35.66 MB` | `78.8%` |
+| **StoikovKV Hybrid (`v0.3.3`)** | **3/3 (100.0%)** | **`True`** (`Turn2Hit=True`, `VPIN=0.740`) | **`36.91`** (`97.1%` FP16) | **`27.09`** | **`33.87 MB`** | **`79.9%` (`4.96×`)** |
+
+### 11.2 Real `Inkling-2-Mini` (`48`-Pass Looped GQA, `384` KV Heads/Token, `ctx = 2,048`)
+
+| Policy (`Inkling-2-Mini` 48L) | Decode (`tok/s`) | Latency (`ms/tok`) | Physical KV (`MB`) | KV Savings | Logit Cosine vs. FP16 |
+|---|---:|---:|---:|---:|---:|
+| **Full FP16** | `55.56` | `18.00` | `395.81 MB` | `0.0%` | `1.0000` |
+| **Standalone H2O** | `54.82` | `18.24` | `71.25 MB` | `82.0%` | `0.9784` |
+| **Standalone Lexico** | `39.89` | `25.07` | `86.96 MB` | `78.0%` | **`0.9960`** |
+| **StoikovKV Hybrid (`v0.3.3`)** | **`41.60`** (`+15.4%` vs `36.04` prior) | **`24.04`** | **`88.82 MB`** | **`77.6%` (`4.46×`)** | **`0.9832`** |
+
+- **`Inkling-MTP-3L + MeMo KG2KV`:** Forward `378` → Consolidated `792` tokens; `Inverse Port 8443 Entity Surfaced = True`.
+
+### 11.3 Live Triton Kernels, EKA-1 MLA Stack & Woodbury Dual Calibration (`sm_89`)
+
+| Benchmark (`RTX 4060 Laptop GPU, sm_89`) | Baseline | Upgraded (`v0.3.3`) | Speedup | Memory / Precision |
+|---|---:|---:|---:|---|
+| **64-tok Batch-Deferred Write Probe (`H=8` / `H=32`)** | `6.840 ms` / `5.742 ms` | **`0.025 ms`** / **`0.041 ms`** | **`270.95×`** / **`140.19×`** | Zero `T×T` matrix |
+| **3D KV Materialize (`H=32, T=4K`)** | `27.757 ms` (`1,060 MB`) | **`0.578 ms`** (`65 MB`) | **`48.00×`** | `16.3×` less temp VRAM |
+| **Fused KV Materialize (`H=8, T=4K`)** | `1.521 ms` | **`0.201 ms`** | **`7.57×`** | `max_err = 0.0e+00` |
+| **Lexico Sparse Decode + RoPE (`4K` / `16K`)** | `2.879 ms` / `10.823 ms` | **`0.150 ms`** / **`0.501 ms`** | **`19.15×`** / **`21.61×`** | `33.1×` less temp VRAM |
+| **Fused Split-K Lexico SDPA (`4K` / `16K`, Zero-Alloc Scratch)** | `0.744 ms` / `2.844 ms` | **`0.215 ms`** / **`0.786 ms`** | **`3.46×`** / **`3.62×`** | `0.01 MB` temp VRAM |
+| **Full 6-Layer EKA-1 MLA Stack (`T=16K`)** | `32.93 ms` (Eager) / `9.50 ms` (FP16) | **`8.15 ms`** | **`4.04×`** vs Eager / **`1.17×`** vs FP16 | `1,920 → 378.1 MB` (`80.3%` saved) |
+| **Calibration Ridge Solve (`FP64 128×1024`, Woodbury Dual)** | `11.622 ms` (Primal) | **`0.874 ms`** (Dual) | **`13.30×`** | Residual `< 1e-12` |
+
+### 11.4 Core Verbose Suites & Distributed Systems Micro-Benchmarks (`v0.3.3`)
+
+- **`bench_calibration_codec.py`:** `s=16`: 1-Step **`1.049 ms`** (down from `1.274 ms`, `+21.4%` faster) vs OMP `10.030 ms` (**`9.56×`**) vs FISTA `10.174 ms` (**`9.70×`**); `s=32`: **`1.043 ms`** vs OMP `27.451 ms` (**`26.32×`**); Hybrid Passkey Top-1 **`100.0%`** (Held-Out `100.0%`, `LogitCos = 0.9998`).
+- **`bench_cache_ablation.py`:** StoikovKV Hybrid (`20.0%` KV, `+Dict 20.7%`): **`100.0%`** Needle `8443`, `0.9824` CSS CosSim, **`54.3%`** Turn-2 H2O Freshness; Matryoshka `m ∈ {2,4,8,12}`: **`1.0000`** accept (`4.00/4`), **`23.9%`** read bandwidth savings.
+- **`bench_hikvp_atlas.py` (`2K → 32K`):** Flat **`258.0 KiB`** GPU LRU (`0.79%` GPU/CPU at `32K`), `100.0%` recall, `100.0%` hit rate, `0` Draft PCIe; `AtlasMemoryBank` KG2KV (`64` triples) build **`65.37 ms`**, 5-step RectAttn **`44.74 ms`** (**`4.54×` faster** than `203.31 ms` prior).
+- **`audit_speculative_distribution.py` (`10,000` draws, Real `Qwen2.5-1.5B`, $T=1.0$):** `m=4` $\alpha=0.9769$ ($p=0.3077$, marg err `7.4e-17`); `m=8` $\alpha=0.9925$ ($\text{TVD}=0.0082 < \text{iid } 0.0118$, $p=0.9809$).
+- **Distributed Control & Transport Plane (`v0.3.3`):**
+  - `KVTransport SKV1 (CRC32, 3.94 MiB)`: encode **`1.67 ms`** (**`2.30 GiB/s`**), decode **`0.94 ms`** (**`4.09 GiB/s`**).
+  - `KVTransport SKV2 (CRC32 + HMAC-SHA256, 3.94 MiB)`: encode **`3.69 ms`** (**`1.04 GiB/s`**), decode **`3.20 ms`**.
+  - `PrefixAwareClusterRouter` (`16` nodes, `4,000` prefixes): `route()` = **`3.44 µs`** (**`291,106 req/s`**), O(1) `topology()` = **`30.58 µs`**.
+  - `EventBus` OTel Snapshot (`500` WAL requests, single-pass): **`4.67 ms`**.
+  - `OnlineRegimeChangeController`: **`51.15 µs/step`** (**`19,548 steps/s`**).
+
+### 11.5 8-Model Cross-Architecture 761,051-Paragraph NIAH Audit (`bench_multimodel_100k_niah.py` + `Nemotron-3-Nano-4B`)
+
+Evaluated across **8 real pretrained models** spanning **4 architecture families** (`Qwen2.5` GQA `d=64`/`128`, `SmolLM2` Llama `q_per_kv=3` & full `32Q/32KV` MHA, `TinyLlama` Llama-2 GQA `d=64`, and **`NVIDIA-Nemotron-3-Nano-4B`** Hybrid Mamba-2 + 4× Attention `NemotronHForCausalLM`) on unseen 5-digit passkeys planted at 4 depths (`10%, 25%, 50%, 75%`) inside haystacks sampled from **`761,051` real Wikipedia paragraphs** (`523.2M` chars, `WikiText-103-raw-v1`, RTX 4060 Laptop GPU, AC power):
+
+| Real Pretrained Model | Architecture (`L / Q / KV / d`) | Full FP16 NIAH (`tok/s`) | Standalone H2O NIAH (`KV Saved`) | **StoikovKV Hybrid NIAH** | **StoikovKV KV Saved** | **TTFT `p50` / `p95`** | **StoikovKV Decode (`tok/s`)** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`Qwen/Qwen2.5-0.5B-Instruct`** | `qwen2` `24L 14Q/2KV d=64` | 4/4 (`80.4`) | 1/4 (`75.6%`) | **3/4 (75.0%)** | **61.8%** | `64.7 / 163.6 ms` | **69.4** |
+| **`HuggingFaceTB/SmolLM2-360M-Instruct`** | `llama` `32L 15Q/5KV d=64` | 4/4 (`71.1`) | 2/4 (`75.7%`) | **4/4 (100.0%)** | **60.4%** | `102.9 / 104.0 ms` | **45.1** |
+| **`TinyLlama/TinyLlama-1.1B-Chat-v1.0`** | `llama` `22L 32Q/4KV d=64` | 4/4 (`90.7`) | 4/4 (`75.7%`) | **4/4 (100.0%)** | **62.5%** | `122.8 / 125.8 ms` | **74.6** |
+| **`HuggingFaceTB/SmolLM2-1.7B-Instruct`** | `llama` `24L 32Q/32KV d=64` | 4/4 (`57.7`) | 2/4 (`75.7%`) | **4/4 (100.0%)** | **61.3%** | `641.3 / 647.2 ms` | **34.4** |
+| **`Qwen/Qwen2.5-1.5B-Instruct`** | `qwen2` `28L 12Q/2KV d=128` | 4/4 (`63.3`) | 0/4 (`75.6%`) | **4/4 (100.0%)** | **47.7%** | `172.0 / 179.4 ms` | **54.8** |
+| **`Qwen/Qwen2.5-3B-Instruct`** | `qwen2` `36L 16Q/2KV d=128` | 4/4 (`5.3`)* | 0/4 (`75.6%`) | **4/4 (100.0%)** | **64.1%** | `462.8 / 473.5 ms` | **5.3** |
+| **`nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` (NF4)** | `nemotron_h` `42L (4×Attn+Mamba2) 40Q/8KV d=128` | 4/4 (`43.0`) | 4/4 (`75.6%`) | **4/4 (100.0%)** | **37.4% (1K) / 38.6% (2K)** | `751.2 / 764.4 ms` | **40.9 (1K) / 41.9 (2K)** |
+| **`Qwen/Qwen2.5-7B-Instruct` (4-bit NF4)** | `qwen2` `28L 28Q/4KV d=128` | 4/4 (`38.6`) | 0/4 (`75.6%`) | **4/4 (100.0%)** | **64.6%** | `692.3 / 704.3 ms` | **32.4** |
+| **Aggregate (All 8 Models, 32 Trials)** | **4 Families, `0.36B–7B`** | **32/32 (100.0%)** | **13/32 (40.6%)** | **31/32 (96.9%)** | **57.5% mean** | — | — |
+
+*\*Note: `Qwen2.5-3B-Instruct` in full FP16 (`~6.2 GB` weights) sits at the 8 GB VRAM ceiling on the RTX 4060 Laptop GPU, causing PCIe paging during decode; 4-bit NF4 `Qwen2.5-7B-Instruct` fits cleanly in VRAM at `32.4–36.9 tok/s`.*
+
+### 11.6 Full-System Chaos Engineering Report (`benchmarks/chaos_test_suite.py`)
+
+| Chaos Suite | Adversarial Workload & Fault Injections | Result | Wall Time |
+|---|---|---|---:|
+| **`chaos_1_core_engine_and_kernels`** | 1,000 mixed `inference_mode()`/`no_grad()` `NaN`/`Inf` controller steps, `1e15` FP16 scale overflow, 2-bit lowbit across `d ∈ {32..256}`, BF16×500 + FP16 Triton Split-K SDPA w/ `local_k_pe=None` | **PASS** (0 NaNs, 0 crashes) | `2,523.4 ms` |
+| **`chaos_2_kv_transport_flood_and_tamper`** | 50 random bit-flip tampers on `SKV2` HMAC-SHA256 packets, 12-thread concurrent client flood, 300 wrong-token probes, mid-frame TCP drops, `max_store_bytes` LRU eviction | **PASS** (`50/50` tamper caught, `300/300` ok, `300/300` bad-auth rejected) | `179.5 ms` |
+| **`chaos_3_cluster_router_storm_and_ssrf`** | 20-thread `32,000`-route concurrent storm + node deaths + VRAM `0.96` spikes + 9 SSRF vectors (`::ffff:169.254.169.254`, `0.0.0.0`, creds, `file://`, `gopher://`) | **PASS** (`9/9` SSRF blocked, `32,000` routes, 0 errors) | `919.1 ms` |
+| **`chaos_4_event_bus_wal_and_prom_injection`** | 8-thread 8,000-event WAL burst + injected corrupt truncated JSONL line + Prometheus newline/metric injection + 5 path-traversal topics | **PASS** (corrupt WAL survived, injection escaped, `5/5` bad topics rejected) | `105.0 ms` |
+| **`chaos_5_http_and_inference_service_chaos`** | FastAPI `/health` path sanitization, `401` auth enforcement, `403` `Origin` spoofing (`localhost:8000.evil.com`), `413` oversized body DoS, `stoikov-inference` OOM FSM hysteresis (`HEALTHY → OOM → RECOVERING → HEALTHY`), C0/bidi prompt sanitization | **PASS** | `4,435.1 ms` |
+
+### 11.7 26B–27B Frontier-Scale Models on 8 GB VRAM (`EKA-1` 26B/52L & `Gemma-3-27B-IT` 62L)
+
+Executed on **`NVIDIA GeForce RTX 4060 Laptop GPU` (`8 GB` VRAM, AC power)** using real pretrained safetensors checkpoints:
+
+| Model & Execution Mode | Architecture | Policy | NIAH Retrieval | KV Saved | Logit Cosine | Peak VRAM | Throughput / TTFT |
+|---|---|---|---|---:|---:|---:|---:|
+| **`soketlabs/EKA-1` (26B, Shared-Expert GPU Resident)** | `52L` Hybrid (`23` Mamba-2 + `6` MLA `32H d_k=192/d_v=128` + `23` MoE) | Full FP16 (`4K`) | **4/4 (100.0%)** | `0.00%` | `1.0000` | `4.49 GiB` | `10.42 tok/s` / `5,559 ms` |
+| **`soketlabs/EKA-1` (26B)** | *(Calibrated in `1.38s`, ridge res `6.9e-16`)* | Standalone H2O (`4K`) | `2/4` (`50.0%`) | `86.13%` | `0.9998` | `4.14 GiB` | `9.78 tok/s` / `5,878 ms` |
+| **`soketlabs/EKA-1` (26B)** | *(15 Ret / 154 H2O / 23 Lexico)* | **StoikovKV Hybrid (`4K`)** | **4/4 (100.0%)** | **`83.89%`** (`482.8 → 77.8 MB`) | **`0.9997`** | **`4.19 GiB`** | `8.99 tok/s` / `7,373 ms` |
+| **`unsloth/gemma-3-27b-it-bnb-4bit` (27B, NVMe Streaming)** | `62L` Gemma-3 (`32Q/16KV d=128`, sliding + global every 6th L) | Full BF16 (`761K`-para NIAH) | **2/2 (100.0%)** | `0.00%` | `1.0000` | `3.44 GiB` | `0.096 tok/s`* / `10,842 ms` |
+| **`unsloth/gemma-3-27b-it-bnb-4bit` (27B)** | *(Zero-shot uncalibrated heuristic)* | Standalone H2O | `0/2` (`0.0%`) | `68.76%` | `0.6192` | `3.27 GiB` | `0.100 tok/s`* / `11,946 ms` |
+| **`unsloth/gemma-3-27b-it-bnb-4bit` (27B)** | *(Zero-shot global-layer protection, 50% ret)* | **StoikovKV Hybrid** | **1/2 (50.0%)** (`75%` hit) | **`48.85%`** | `0.5969` | **`3.34 GiB`** | `0.087 tok/s`* / `13,141 ms` |
+
+*\*Note: `Gemma-3-27B-IT` (`16.3 GB` 4-bit NF4 safetensors) exceeds the 8 GB VRAM + 15 GB host RAM envelope, so [bench_gemma3_27b_streaming.py](file:///mnt/storage/Projects/HashCode/benchmarks/bench_gemma3_27b_streaming.py) streams all 62 NF4 `Gemma3DecoderLayer` blocks layer-by-layer from NVMe onto CUDA (`3.34–3.44 GiB` peak VRAM). Decode throughput is NVMe-bandwidth-bound (`~0.09–0.10 tok/s`); zero-shot StoikovKV Hybrid recovers the 75%-depth passkey (`91537.`) where Standalone H2O collapses to `0/2` (`9999999` / `5-digit : 5-`), while calibrated `EKA-1` (`26B`) achieves `4/4 (100.0%)` at `83.89%` KV savings.*
+
+### 11.8 NInfer-Inspired 5-Pillar Throughput Upgrade (`FullModelCUDAGraphRunner` + `ContinuousBatchedRunner` + `DoubleBufferedGemma3Streamer`)
+
+Measured on **`NVIDIA GeForce RTX 4060 Laptop GPU` (`8 GB` VRAM, AC power)** via [bench_ninfer_speedups.py](file:///mnt/storage/Projects/HashCode/benchmarks/bench_ninfer_speedups.py) ([ninfer_speedup_report.json](file:///mnt/storage/Projects/HashCode/benchmarks/results/ninfer_speedup_report.json)):
+
+| Model | Eager HF (`C=1`) | CUDAGraph `C=1` | CUDAGraph `C=4` | CUDAGraph `C=8` | CUDAGraph `C=16` | CUDAGraph `C=32` | Peak Speedup vs Eager `C=1` | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Qwen/Qwen2.5-0.5B-Instruct`** | `106.0 tok/s` | **`164.2 tok/s`** (`1.55×`) | `607.8 tok/s` | `1,062.6 tok/s` | `1,731.5 tok/s` | **`2,486.3 tok/s`** (`12.87 ms/step`) | **`23.46×`** | `2.24 GiB` |
+| **`Qwen/Qwen2.5-1.5B-Instruct`** | `67.7 tok/s` | `68.6 tok/s` | `239.7 tok/s` | `424.7 tok/s` | **`707.1 tok/s`** (`22.63 ms/step`) | — | **`10.44×`** | `3.66 GiB` |
+| **`Qwen/Qwen2.5-7B-Instruct` (4-bit NF4)** | `39.5 tok/s` | `38.8 tok/s` | `55.3 tok/s` | **`102.2 tok/s`** (`78.30 ms/step`) | — | — | **`2.59×`** | `5.70 GiB` |
+| **`Gemma-3-27B-IT` (`62L` NF4, `10L` GPU + `16L` Pinned RAM + Async Ping-Pong)** | `0.096 tok/s` *(Sync NVMe)* | **`0.156 tok/s`** (`1.63×`) | — | **`1.250 tok/s`** (`6,398 ms/step`) | — | — | **`13.02×`** | `6.17 GiB` |
+
+### 11.9 Universal Pure-Python + Triton W4A16 Fused Engine (`FastW4TransformerEngine`, `C=1` Single-Stream, Zero Batching / Zero Speculation)
+
+Measured across **7 real pretrained models** (`0.36B → 7B`, `Llama` & `Qwen2.5` families) via [bench_fast_w4_all_models.py](file:///mnt/storage/Projects/HashCode/benchmarks/bench_fast_w4_all_models.py) ([fast_w4_all_models.json](file:///mnt/storage/Projects/HashCode/benchmarks/results/fast_w4_all_models.json)) on **`NVIDIA GeForce RTX 4060 Laptop GPU` (`8 GB` VRAM, `256 GB/s` GDDR6, AC power)**. Zero C++, zero Rust, zero `bitsandbytes`, zero HuggingFace in the hot loop — 100% readable Python + Split-K Triton W4A16 kernels captured in a single `torch.cuda.CUDAGraph`, integrated directly into [`StoikovInferenceEngine`](file:///mnt/storage/Projects/HashCode/src/stoikov_kv/server.py):
+
+| Real Pretrained Model | Before (`HF Eager C=1`) | **FastW4 Triton (`C=1`, Single-Stream)** | `C=1` Speedup | Step Latency | Effective Bandwidth | Packed Weight | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`HuggingFaceTB/SmolLM2-360M-Instruct`** | `71.1 tok/s` | **`597.6 tok/s`** *(peak `632.6`)* | **`8.41×`** | **`1.67 ms/tok`** | `161.8 GB/s` | `277.3 MB` | `0.34 GiB` |
+| **`Qwen/Qwen2.5-0.5B-Instruct`** | `80.4 tok/s` | **`554.5 tok/s`** *(peak `616.9`)* | **`6.90×`** | **`1.80 ms/tok`** | **`272.2 GB/s`** | `502.7 MB` | `0.56 GiB` |
+| **`TinyLlama/TinyLlama-1.1B-Chat-v1.0`** | `90.7 tok/s` | **`355.2 tok/s`** | **`3.92×`** | **`2.82 ms/tok`** | **`219.8 GB/s`** | `633.8 MB` | `0.76 GiB` |
+| **`Qwen/Qwen2.5-1.5B-Instruct`** | `63.3 tok/s` | **`245.9 tok/s`** *(peak `253.6`)* | **`3.88×`** | **`4.07 ms/tok`** | **`289.2 GB/s`** | `1,204.4 MB` | `1.35 GiB` |
+| **`HuggingFaceTB/SmolLM2-1.7B-Instruct`** | `57.7 tok/s` | **`222.9 tok/s`** | **`3.86×`** | **`4.49 ms/tok`** | **`225.0 GB/s`** | `1,033.7 MB` | `1.36 GiB` |
+| **`Qwen/Qwen2.5-3B-Instruct`** | `5.3 tok/s` *(FP16 paging)* | **`125.9 tok/s`** | **`23.75×`** | **`7.94 ms/tok`** | **`259.6 GB/s`** | `2,111.3 MB` | `2.32 GiB` |
+| **`Qwen/Qwen2.5-7B-Instruct`** | `38.6 tok/s` *(BNB NF4)* | **`60.9 tok/s`** | **`1.58×`** | **`16.41 ms/tok`** | **`268.8 GB/s`** *(105% HBM)* | `4,516.9 MB` | `5.12 GiB` |
+
+### 11.10 Lossless Speculative Decoding (`C=1`) & Tensor-Core Batched W4A16 (`C=4..32`) (`bench_fast_w4_spec_and_batch.py`)
+
+Measured on **`NVIDIA GeForce RTX 4060 Laptop GPU` (`8 GB` VRAM, AC power)** using [`FastW4SpeculativeEngine`](file:///mnt/storage/Projects/HashCode/src/stoikov_kv/fast_w4_engine.py) (`Qwen2.5-0.5B` W4A16 draft, `γ=5`, verified `exact_greedy_match=True` on all targets) and [`FastW4BatchedDecodeRunner`](file:///mnt/storage/Projects/HashCode/src/stoikov_kv/fast_w4_engine.py) (`_w4a16_gemm_small_m_kernel` FP16 Tensor Cores, [fast_w4_spec_and_batch.json](file:///mnt/storage/Projects/HashCode/benchmarks/results/fast_w4_spec_and_batch.json)):
+
+| Model (`W4A16`) | Raw `C=1` | **Speculative `C=1` (`0.5B` Draft, Exact Match)** | **Batched `C=4`** | **Batched `C=8`** | **Batched `C=16`** | **Batched `C=32`** | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Qwen/Qwen2.5-0.5B-Instruct`** | **`591.8 tok/s`** | — | — | `737.7 tok/s` | `1,457.7 tok/s` | **`2,909.3 tok/s`** (`11.0 ms`) | `0.65 GiB` |
+| **`Qwen/Qwen2.5-1.5B-Instruct`** | **`252.6 tok/s`** | `174.7 tok/s` *(35.7% acc, eager verify)* | — | `578.4 tok/s` | `1,198.9 tok/s` | **`1,866.7 tok/s`** (`17.1 ms`) | `2.00 GiB` |
+| **`Qwen/Qwen2.5-3B-Instruct`** | **`126.2 tok/s`** | `103.8 tok/s` *(23.6% acc, eager verify)* | — | `448.8 tok/s` | **`891.8 tok/s`** (`17.9 ms`) | — | `2.78 GiB` |
+| **`Qwen/Qwen2.5-7B-Instruct`** | **`61.0 tok/s`** | **`94.4 tok/s`** (**`1.55×`** vs W4 / **`2.45×`** vs BNB, `38.4%` acc) | `172.4 tok/s` | `309.2 tok/s` | **`513.9 tok/s`** (`31.1 ms`) | — | `5.26–5.63 GiB` |

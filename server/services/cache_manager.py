@@ -2,6 +2,7 @@ import asyncio
 import re
 import secrets
 import threading
+import weakref
 from collections import OrderedDict
 from typing import Dict, Optional, Tuple
 
@@ -18,16 +19,30 @@ class CacheManager:
         self._lock = threading.RLock()
         self._session_async_locks: Dict[str, asyncio.Lock] = {}
         self.gpu_lock = threading.Lock()
-        self._async_gpu_locks: Dict[int, asyncio.Lock] = {}
+        self._async_gpu_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+            weakref.WeakKeyDictionary()
+        )
 
     def get_async_gpu_lock(self) -> asyncio.Lock:
-        loop_id = id(asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
         with self._lock:
-            lk = self._async_gpu_locks.get(loop_id)
+            lk = self._async_gpu_locks.get(loop)
             if lk is None:
                 lk = asyncio.Lock()
-                self._async_gpu_locks[loop_id] = lk
+                self._async_gpu_locks[loop] = lk
             return lk
+
+    def _evict_one_idle_lru(self) -> None:
+        """Evicts the oldest LRU session not actively locked by an in-flight stream."""
+        for candidate_id in list(self.caches.keys()):
+            lk = self._session_async_locks.get(candidate_id)
+            if lk is None or not lk.locked():
+                self.caches.pop(candidate_id, None)
+                self._session_async_locks.pop(candidate_id, None)
+                return
+        # Fallback if every session is locked: evict oldest cache entry without dropping its active lock
+        if self.caches:
+            self.caches.popitem(last=False)
 
     @staticmethod
     def normalize_session_id(session_id: Optional[str], *, allow_generate: bool = True) -> str:
@@ -70,8 +85,7 @@ class CacheManager:
                 self.caches.move_to_end(sid)
                 return sid, self.caches[sid]
             while len(self.caches) >= self.max_sessions:
-                evicted_id, _ = self.caches.popitem(last=False)
-                self._session_async_locks.pop(evicted_id, None)
+                self._evict_one_idle_lru()
             self.caches[sid] = self._build_cache(sid, policy_mode=policy_mode)
             return sid, self.caches[sid]
 
@@ -80,8 +94,7 @@ class CacheManager:
         with self._lock:
             if sid not in self.caches:
                 while len(self.caches) >= self.max_sessions:
-                    evicted_id, _ = self.caches.popitem(last=False)
-                    self._session_async_locks.pop(evicted_id, None)
+                    self._evict_one_idle_lru()
             self.caches[sid] = cache
             self.caches.move_to_end(sid)
             return sid

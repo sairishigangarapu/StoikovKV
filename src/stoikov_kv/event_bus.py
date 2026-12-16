@@ -31,6 +31,7 @@ import math
 import os
 import platform
 import queue
+import re
 import socket
 import subprocess
 import tempfile
@@ -50,6 +51,13 @@ TOPIC_REQUESTS = "inference.requests"
 TOPIC_TELEMETRY = "inference.telemetry"
 TOPIC_KV_STATE = "inference.kv_state"
 TOPIC_POLICY = "inference.policy"
+_VALID_TOPIC_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _escape_prom_label(val: Any) -> str:
+    """Escapes Prometheus / OpenMetrics label values per exposition spec (blocks label/metric injection)."""
+    s = str(val)
+    return s.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +242,7 @@ class HardwareProbe:
         self._refresh_interval_s = max(0.25, float(refresh_interval_s))
         self._node_id = node_id or os.environ.get("STOIKOV_NODE_ID") or socket.gethostname()
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._cached: Optional[HardwareSnapshot] = None
         self._last_probe_ts: float = 0.0
 
@@ -246,11 +255,30 @@ class HardwareProbe:
                 and (now - self._last_probe_ts) < self._refresh_interval_s
             ):
                 return self._cached
-        snap = self._capture(self._node_id)
-        with self._lock:
-            self._cached = snap
-            self._last_probe_ts = now
-        return snap
+        # Single-flight refresh: prevents concurrent callers from spawning parallel nvidia-smi subprocesses
+        if not force_refresh and not self._refresh_lock.acquire(blocking=False):
+            with self._lock:
+                if self._cached is not None:
+                    return self._cached
+            self._refresh_lock.acquire()
+        elif force_refresh:
+            self._refresh_lock.acquire()
+        try:
+            now2 = time.monotonic()
+            with self._lock:
+                if (
+                    not force_refresh
+                    and self._cached is not None
+                    and (now2 - self._last_probe_ts) < self._refresh_interval_s
+                ):
+                    return self._cached
+            snap = self._capture(self._node_id)
+            with self._lock:
+                self._cached = snap
+                self._last_probe_ts = time.monotonic()
+            return snap
+        finally:
+            self._refresh_lock.release()
 
     @staticmethod
     def _capture(node_id: str) -> HardwareSnapshot:
@@ -437,9 +465,11 @@ class LocalWALBroker:
         self._scan_existing_offsets()
 
     def _topic_dir(self, topic: str) -> Path:
-        safe_topic = topic.replace("/", "_").replace("..", "_")
-        tdir = self.root_dir / safe_topic
-        tdir.mkdir(parents=True, exist_ok=True)
+        raw_t = str(topic or "").strip()
+        if not raw_t or ".." in raw_t or not _VALID_TOPIC_RE.match(raw_t):
+            raise ValueError(f"Invalid WAL topic name: {topic!r}")
+        tdir = self.root_dir / raw_t
+        tdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return tdir
 
     def _partition_path(self, topic: str, partition: int) -> Path:
@@ -853,9 +883,14 @@ class InferenceEconomicsConsumer:
         self.itl_slo_ms = float(itl_slo_ms)
         self.gpu_hourly_rates_usd = dict(gpu_hourly_rates_usd or DEFAULT_GPU_HOURLY_RATES_USD)
 
-    def summarize(self, topic: str = TOPIC_REQUESTS) -> List[EngineSLOReport]:
+    def summarize(
+        self,
+        topic: str = TOPIC_REQUESTS,
+        events: Optional[List[InferenceEvent]] = None,
+    ) -> List[EngineSLOReport]:
         buckets: Dict[Tuple[str, str, str], List[InferenceEvent]] = defaultdict(list)
-        for ev in self.broker.consume(topic):
+        src = events if events is not None else self.broker.consume(topic)
+        for ev in src:
             pstate = str(ev.hardware.get("power_state", "UNKNOWN"))
             buckets[(ev.engine, ev.model_id, pstate)].append(ev)
 
@@ -1039,7 +1074,7 @@ class IncrementalWindowSLOConsumer:
             total_wall_s = (max(end_ts) - min(start_ts)) if (start_ts and end_ts and max(end_ts) > min(start_ts)) else max(wall_sum, 1e-6)
             agg_tok_s = total_out_tokens / max(total_wall_s, 1e-6)
             costs = {
-                tier: round((rate / 3600.0) / max(agg_tok_s, 1e-6) * 1_000_000.0, 4)
+                tier: (round((rate / 3600.0) * (1_000_000.0 / agg_tok_s), 4) if agg_tok_s > 0.0 else 0.0)
                 for tier, rate in self.gpu_hourly_rates_usd.items()
             }
             reports.append(
@@ -1192,7 +1227,7 @@ def build_otel_cluster_snapshot(
         )
 
     consumer = InferenceEconomicsConsumer(broker=broker, ttft_slo_ms=ttft_slo_ms, itl_slo_ms=itl_slo_ms)
-    slo_reports = [asdict(r) for r in consumer.summarize()]
+    slo_reports = [asdict(r) for r in consumer.summarize(events=req_events)]
 
     total_gpus = sum(len(n["gpus"]) for n in nodes_out)
     total_vram_mb = round(sum(g["vram_total_mb"] for n in nodes_out for g in n["gpus"]), 2)
@@ -1245,7 +1280,11 @@ def export_prometheus_metrics(snapshot: Dict[str, Any]) -> str:
             val = g.get(m_key)
             if val is None:
                 continue
-            lbl = f'node="{nid}",gpu="{g["index"]}",name="{g["name"]}",backend="{g["backend"]}",power_state="{pstate}"'
+            lbl = (
+                f'node="{_escape_prom_label(nid)}",gpu="{_escape_prom_label(g["index"])}",'
+                f'name="{_escape_prom_label(g["name"])}",backend="{_escape_prom_label(g["backend"])}",'
+                f'power_state="{_escape_prom_label(pstate)}"'
+            )
             samples.append(f"{m_name}{{{lbl}}} {val}")
         if samples:
             lines.append(f"# HELP {m_name} {m_help}")
@@ -1259,7 +1298,11 @@ def export_prometheus_metrics(snapshot: Dict[str, Any]) -> str:
             val = r.get(m_key)
             if val is None:
                 continue
-            lbl = f'engine="{r["engine"]}",model="{r["model_id"]}",power_state="{r["power_state"]}"'
+            lbl = (
+                f'engine="{_escape_prom_label(r["engine"])}",'
+                f'model="{_escape_prom_label(r["model_id"])}",'
+                f'power_state="{_escape_prom_label(r["power_state"])}"'
+            )
             samples.append(f"{m_name}{{{lbl}}} {val}")
         if samples:
             lines.append(f"# HELP {m_name} {m_help}")
@@ -1270,13 +1313,15 @@ def export_prometheus_metrics(snapshot: Dict[str, Any]) -> str:
     broker_info = snapshot.get("broker") or {}
     pstats = broker_info.get("producer_stats") or {}
     if pstats:
-        mode = str(broker_info.get("mode", "local_wal"))
+        mode = _escape_prom_label(broker_info.get("mode", "local_wal"))
+        dropped_val = int(pstats.get("dropped_events", pstats.get("dropped", 0)))
+        queued_val = int(pstats.get("queued_events", pstats.get("queue_depth", 0)))
         lines.append("# HELP stoikov_event_bus_producer_dropped_total Events dropped by non-blocking producer under backpressure")
         lines.append("# TYPE stoikov_event_bus_producer_dropped_total counter")
-        lines.append(f'stoikov_event_bus_producer_dropped_total{{mode="{mode}"}} {int(pstats.get("dropped", 0))}')
+        lines.append(f'stoikov_event_bus_producer_dropped_total{{mode="{mode}"}} {dropped_val}')
         lines.append("# HELP stoikov_event_bus_producer_queue_depth Current queued events awaiting background WAL flush")
         lines.append("# TYPE stoikov_event_bus_producer_queue_depth gauge")
-        lines.append(f'stoikov_event_bus_producer_queue_depth{{mode="{mode}"}} {int(pstats.get("queue_depth", 0))}')
+        lines.append(f'stoikov_event_bus_producer_queue_depth{{mode="{mode}"}} {queued_val}')
 
     return "\n".join(lines) + "\n"
 

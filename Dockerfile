@@ -28,7 +28,12 @@ COPY config /app/config
 
 RUN python3 -m pip install --no-cache-dir --upgrade pip \
     && python3 -m pip install --no-cache-dir --index-url "${TORCH_INDEX_URL}" torch \
-    && python3 -m pip install --no-cache-dir -e ".[server]"
+    && python3 -m pip install --no-cache-dir -e ".[server]" \
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin stoikov \
+    && mkdir -p /shared/hikvp_cold \
+    && chown -R stoikov:stoikov /app /shared/hikvp_cold
+
+USER stoikov
 
 EXPOSE 8000
 

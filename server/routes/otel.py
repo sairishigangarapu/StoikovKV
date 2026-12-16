@@ -8,9 +8,10 @@ Exposes:
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Query
 from fastapi.responses import PlainTextResponse
@@ -43,7 +44,12 @@ _producer = NonBlockingEventProducer(broker=_broker, hardware_probe=_probe, star
 
 
 class OTelIngestItem(BaseModel):
-    topic: str = Field(default=TOPIC_REQUESTS)
+    topic: Literal[
+        "inference.requests",
+        "inference.telemetry",
+        "inference.kv_state",
+        "inference.policy",
+    ] = Field(default=TOPIC_REQUESTS)
     engine: str = Field(..., min_length=1, max_length=64)
     model_id: str = Field(..., min_length=1, max_length=128)
     payload: Dict[str, Any] = Field(default_factory=dict)
@@ -62,7 +68,8 @@ async def get_otel_cluster(
     max_traces: int = Query(default=40, ge=1, le=200),
 ) -> Dict[str, Any]:
     """Return live multi-node, multi-GPU & inference SLO/trace OpenTelemetry snapshot."""
-    snap = build_otel_cluster_snapshot(
+    snap = await asyncio.to_thread(
+        build_otel_cluster_snapshot,
         broker=_broker,
         local_probe=_probe,
         ttft_slo_ms=ttft_slo_ms,
@@ -71,7 +78,6 @@ async def get_otel_cluster(
     )
     snap["broker"] = {
         "mode": getattr(_broker, "transport_mode", "local_wal"),
-        "wal_dir": str(_WAL_DIR),
         "producer_stats": _producer.stats(),
     }
     return snap
@@ -95,7 +101,7 @@ async def ingest_otel_events(batch: OTelIngestBatch) -> Dict[str, Any]:
             accepted += 1
         else:
             dropped += 1
-    _producer.flush()
+    await asyncio.to_thread(_producer.flush)
     return {"accepted": accepted, "dropped": dropped, "producer_stats": _producer.stats()}
 
 
@@ -105,7 +111,8 @@ async def get_prometheus_metrics(
     itl_slo_ms: float = Query(default=60.0, ge=1.0, le=5000.0),
 ) -> PlainTextResponse:
     """Prometheus / OpenMetrics text exposition endpoint."""
-    snap = build_otel_cluster_snapshot(
+    snap = await asyncio.to_thread(
+        build_otel_cluster_snapshot,
         broker=_broker,
         local_probe=_probe,
         ttft_slo_ms=ttft_slo_ms,

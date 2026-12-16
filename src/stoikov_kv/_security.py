@@ -27,6 +27,7 @@ import torch
 MAX_CHECKPOINT_BYTES: int = 4 * 1024 * 1024 * 1024  # 4 GiB hard ceiling for metadata/artifact .pt loads
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ROLE_INJECTION_RE = re.compile(r"(?im)^(\s*)(system|user|assistant)\s*:")
+_CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
 
 
 def _current_uid() -> Optional[int]:
@@ -141,9 +142,9 @@ def validate_safe_path(
     for base in check_bases:
         _check_no_symlinks_under_base(abs_no_resolve, base)
 
-    # Also check up to 4 immediate parent levels on arbitrary absolute paths
+    # Walk all ancestor directories (up to 64 levels) to block deep symlink escapes
     anc = abs_no_resolve.parent
-    for _ in range(4):
+    for _ in range(64):
         if anc == anc.parent:
             break
         if os.path.islink(anc):
@@ -219,6 +220,18 @@ def secure_makedirs(
     return str(resolved)
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    """Best-effort fsync on parent directory FD after atomic os.replace for crash durability."""
+    try:
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 def secure_atomic_write_bytes(
     path: Union[str, os.PathLike],
     data: bytes,
@@ -228,7 +241,7 @@ def secure_atomic_write_bytes(
     """Atomically writes `data` to `path` with `0o600` mode, refusing symlink targets."""
     target = validate_safe_path(path, allowed_roots=allowed_roots)
     parent = target.parent
-    os.makedirs(parent, mode=0o700, exist_ok=True)
+    secure_makedirs(parent, allowed_roots=allowed_roots)
     if os.path.islink(target):
         raise ValueError(f"Refusing to overwrite symlink: {str(target)!r}")
 
@@ -242,6 +255,7 @@ def secure_atomic_write_bytes(
         if os.path.islink(target):
             raise ValueError(f"TOCTOU symlink detected at target: {str(target)!r}")
         os.replace(tmp_path, str(target))
+        _fsync_dir(parent)
     except BaseException:
         try:
             if os.path.exists(tmp_path):
@@ -261,7 +275,7 @@ def secure_torch_save(
     """Atomically saves PyTorch state `obj` to `path` with `0o600` owner-only permissions."""
     target = validate_safe_path(path, allowed_roots=allowed_roots)
     parent = target.parent
-    os.makedirs(parent, mode=0o700, exist_ok=True)
+    secure_makedirs(parent, allowed_roots=allowed_roots)
     if os.path.islink(target):
         raise ValueError(f"Refusing to overwrite symlink: {str(target)!r}")
 
@@ -275,6 +289,7 @@ def secure_torch_save(
         if os.path.islink(target):
             raise ValueError(f"TOCTOU symlink detected at target: {str(target)!r}")
         os.replace(tmp_path, str(target))
+        _fsync_dir(parent)
     except BaseException:
         try:
             if os.path.exists(tmp_path):
@@ -346,14 +361,15 @@ def is_trusted_host_header(host_header: Optional[str], bind_host: str) -> bool:
 
 def sanitize_chat_content(text: str, max_chars: int = 65536) -> str:
     """
-    Strips NUL/control characters and neutralizes raw line-start `System:`/`User:`/`Assistant:`
+    Strips NUL/C0/bidi control characters and neutralizes raw line-start `System:`/`User:`/`Assistant:`
     role-spoofing delimiters when formatting fallback plain-text chat prompts.
     """
     if not isinstance(text, str):
         raise ValueError("Message content must be a string.")
     if len(text) > max_chars:
         raise ValueError(f"Message content exceeds maximum length ({max_chars} chars).")
-    cleaned = text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CONTROL_AND_BIDI_RE.sub("", cleaned)
     return _ROLE_INJECTION_RE.sub(r"\1[\2]:", cleaned)
 
 

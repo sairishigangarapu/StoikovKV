@@ -92,7 +92,13 @@ def build_app(
             ),
         )
 
-    app = FastAPI(title=f"StoikovKV Inference Service ({active_role})", version="1.0.0", docs_url=None, redoc_url=None)
+    app = FastAPI(
+        title=f"StoikovKV Inference Service ({active_role})",
+        version="1.0.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.server.cors_origins,
@@ -112,8 +118,12 @@ def build_app(
             return
         import hmac
 
-        supplied = x_api_key or (authorization[7:] if authorization and authorization.lower().startswith("bearer ") else authorization)
-        if not supplied or not hmac.compare_digest(supplied, key):
+        raw = x_api_key or (
+            authorization[7:].strip()
+            if authorization and authorization.lower().startswith("bearer ")
+            else (authorization.strip() if authorization else "")
+        )
+        if not raw or not hmac.compare_digest(raw.encode("utf-8"), key.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Unauthorized")
 
     @app.on_event("startup")
@@ -165,7 +175,7 @@ def build_app(
         return {"cancelled": True}
 
     @app.get("/health", response_model=HealthReport)
-    def health() -> HealthReport:
+    async def health() -> HealthReport:
         runtime_health = runtime.health()
         state = worker.recovery.state.value
         if state == "HEALTHY":
@@ -188,7 +198,7 @@ def build_app(
         )
 
     @app.get("/readiness", response_model=ReadinessReport)
-    def readiness() -> ReadinessReport:
+    async def readiness() -> ReadinessReport:
         reasons: List[str] = []
         if not runtime.is_loaded:
             reasons.append("model_not_loaded")
@@ -201,8 +211,8 @@ def build_app(
         )
 
     @app.get("/metrics", response_model=MetricsReport)
-    def metrics() -> MetricsReport:
-        m = worker.metrics()
+    async def metrics() -> MetricsReport:
+        m = await asyncio.to_thread(worker.metrics)
         res = m.pop("resources", {})
         return MetricsReport(
             model_id=runtime.config.model_name,
@@ -221,7 +231,7 @@ def build_app(
         )
 
     @app.get("/recovery", dependencies=[Depends(require_key)])
-    def recovery_history() -> Dict[str, Any]:
+    async def recovery_history() -> Dict[str, Any]:
         return {
             "state": worker.recovery.state.value,
             "transitions": [t.model_dump() for t in worker.recovery.history()],

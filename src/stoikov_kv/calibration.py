@@ -657,10 +657,11 @@ def _inspect_model_architecture(
             f"dict_atoms={dict_atoms} must be in [1, 32767] for int16 index compatibility."
         )
 
-    # Locate decoder layers list
+    # Locate decoder layers list (supports standard HF Transformers + Nemotron-H/Mamba-2 backbones)
     layers_module = None
     for candidate_path in (
         ("model", "layers"),
+        ("backbone", "layers"),
         ("model", "llm", "layers"),
         ("model", "language_model", "layers"),
         ("layers",),
@@ -681,17 +682,23 @@ def _inspect_model_architecture(
             "Could not locate transformer decoder layers collection matching config.num_hidden_layers."
         )
 
-    # Verify each layer has self_attn with q_proj, k_proj, v_proj
+    # Verify attention layers expose {q_proj, k_proj, v_proj} (hybrid SSM models like Nemotron-H
+    # interleave Mamba-2/MLP layers with Attention layers via `.mixer`)
+    attn_layer_count = 0
     for l_idx in range(num_layers):
-        attn_mod = getattr(layers_module[l_idx], "self_attn", None) or getattr(
-            layers_module[l_idx], "attn", None
+        attn_mod = (
+            getattr(layers_module[l_idx], "self_attn", None)
+            or getattr(layers_module[l_idx], "attn", None)
+            or getattr(layers_module[l_idx], "mixer", None)
         )
-        if attn_mod is None or not all(
+        if attn_mod is not None and all(
             hasattr(attn_mod, proj) for proj in ("q_proj", "k_proj", "v_proj")
         ):
-            raise ValueError(
-                f"Layer {l_idx} does not expose standard self_attn.{{q_proj, k_proj, v_proj}} modules."
-            )
+            attn_layer_count += 1
+    if attn_layer_count == 0:
+        raise ValueError(
+            "No decoder layer exposes standard {q_proj, k_proj, v_proj} attention projection modules."
+        )
 
     param = next(model.parameters(), None)
     device = param.device if param is not None else torch.device("cpu")
@@ -764,6 +771,9 @@ def score_write_time(
         raise ValueError(
             f"Incompatible head_dim between K ({k_fp32.shape[-1]}) and U_Q ({u_fp32.shape[-2]})."
         )
+
+    if k_fp32.shape[-2] == 0:
+        return torch.empty(k_fp32.shape[:-1], device=k_fp32.device, dtype=torch.float32)
 
     k_proj = torch.matmul(k_fp32, u_fp32)  # [..., seq_len, r]
     v_norm = torch.norm(v_fp32, p=2, dim=-1)
@@ -1132,7 +1142,8 @@ def _train_layer_dictionary(
     # 2. Alternating Sparse Coding + Adam Dictionary Updates
     D_param = nn.Parameter(D_init.clone())
     optimizer = torch.optim.Adam([D_param], lr=lr)
-    rec_loss_val = 0.0
+    eye_r = torch.eye(r_svd, device=device, dtype=torch.float32)
+    rec_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
 
     for step in range(max(1, int(adam_steps))):
         optimizer.zero_grad()
@@ -1147,7 +1158,6 @@ def _train_layer_dictionary(
         rec_loss = F.mse_loss(X_rec, X_norm)
 
         gram_primary = torch.matmul(D_unit[:, :r_svd].T, D_unit[:, :r_svd])
-        eye_r = torch.eye(r_svd, device=device, dtype=torch.float32)
         coherence_loss = 0.05 * F.mse_loss(gram_primary, eye_r)
 
         loss = rec_loss + coherence_loss
@@ -1156,30 +1166,39 @@ def _train_layer_dictionary(
 
         with torch.no_grad():
             D_param.data.copy_(F.normalize(D_param.data, p=2, dim=0))
-        rec_loss_val = float(rec_loss.detach().cpu().item())
 
-    # 3. Numerically Stable Ridge Solve in FP64
+    rec_loss_val = float(rec_loss.detach().cpu().item())
+
+    # 3. Numerically Stable Dual Woodbury Ridge Solve in FP64 (head_dim x head_dim: ~512x fewer FLOPs & MPS-safe)
     with torch.no_grad():
-        D_final_fp64 = F.normalize(D_param.detach().to(torch.float64), p=2, dim=0)  # [head_dim, n_atoms]
-        eye_m = torch.eye(n_atoms, device=device, dtype=torch.float64)
-        gram_reg = torch.matmul(D_final_fp64.T, D_final_fp64) + float(ridge_lambda) * eye_m
-        W_ridge_fp64 = torch.linalg.solve(gram_reg, D_final_fp64.T)  # [n_atoms, head_dim]
+        solve_dev = torch.device("cpu") if device.type == "mps" else device
+        D_final_fp64 = F.normalize(
+            D_param.detach().to(device=solve_dev, dtype=torch.float64), p=2, dim=0
+        )  # [head_dim, n_atoms]
+        eye_d = torch.eye(head_dim, device=solve_dev, dtype=torch.float64)
+        dual_reg = torch.matmul(D_final_fp64, D_final_fp64.T) + float(ridge_lambda) * eye_d
+        W_ridge_fp64 = torch.linalg.solve(dual_reg, D_final_fp64).T  # [n_atoms, head_dim]
 
-        # Verify linear system residual ||(D^T D + lambda I) W_ridge - D^T||_F / ||D^T||_F
+        # Verify primal residual ||(D^T D + lambda I) W_ridge - D^T||_F / ||D^T||_F without materializing n_atoms x n_atoms
+        dw = torch.matmul(D_final_fp64, W_ridge_fp64)  # [head_dim, head_dim]
+        lhs_minus_rhs = torch.matmul(D_final_fp64.T, dw) + float(ridge_lambda) * W_ridge_fp64 - D_final_fp64.T
         solve_residual = float(
-            (
-                torch.norm(torch.matmul(gram_reg, W_ridge_fp64) - D_final_fp64.T)
-                / torch.norm(D_final_fp64.T).clamp(min=1e-12)
-            ).item()
+            (torch.norm(lhs_minus_rhs) / torch.norm(D_final_fp64.T).clamp(min=1e-12)).item()
         )
-        # Fallback to dual head_dim x head_dim Woodbury solve if gram_reg is ill-conditioned
+        # Fallback to primal n_atoms x n_atoms solve if dual is ill-conditioned
         if not math.isfinite(solve_residual) or solve_residual > 1e-6:
-            eye_d = torch.eye(head_dim, device=device, dtype=torch.float64)
-            dual_reg = torch.matmul(D_final_fp64, D_final_fp64.T) + float(ridge_lambda) * eye_d
-            W_ridge_fp64 = torch.linalg.solve(dual_reg, D_final_fp64).T
+            eye_m = torch.eye(n_atoms, device=solve_dev, dtype=torch.float64)
+            gram_reg = torch.matmul(D_final_fp64.T, D_final_fp64) + float(ridge_lambda) * eye_m
+            W_ridge_fp64 = torch.linalg.solve(gram_reg, D_final_fp64.T)
+            solve_residual = float(
+                (
+                    torch.norm(torch.matmul(gram_reg, W_ridge_fp64) - D_final_fp64.T)
+                    / torch.norm(D_final_fp64.T).clamp(min=1e-12)
+                ).item()
+            )
 
-        D_final = D_final_fp64.to(torch.float32)
-        W_ridge = W_ridge_fp64.to(torch.float32)
+        D_final = D_final_fp64.to(device=device, dtype=torch.float32)
+        W_ridge = W_ridge_fp64.to(device=device, dtype=torch.float32)
 
     return D_final, W_ridge, {"rec_mse": rec_loss_val, "solve_rel_residual": solve_residual}
 
@@ -1276,7 +1295,7 @@ def _compute_streaming_layer_attention_stats(
             key_pad = (attention_mask[:, :q_end] == 0).unsqueeze(1).unsqueeze(2)
             scores = scores.masked_fill(key_pad, float("-inf"))
 
-        probs = torch.softmax(scores, dim=-1)
+        probs = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
         if attention_mask is not None and attention_mask.shape[-1] >= q_end:
             valid_q = (attention_mask[:, q_start:q_end] != 0).to(torch.float32)[:, None, :, None]
             valid_k = (attention_mask[:, :q_end] != 0).to(torch.float32)[:, None, None, :]
@@ -2074,7 +2093,7 @@ def evaluate_compressed_cache_passkey(
         def _make_kv_hooks(layer_idx: int, attn_mod: nn.Module):
             def _k_hook(_mod: nn.Module, args: Tuple[Any, ...], k_out: torch.Tensor) -> torch.Tensor:
                 hidden_in = args[0]
-                v_out = F.linear(hidden_in, attn_mod.v_proj.weight, attn_mod.v_proj.bias)
+                v_out = attn_mod.v_proj(hidden_in)
                 bsz, slen, _ = k_out.shape
                 if slen <= sink_tokens + 1:
                     cached_v_hat[layer_idx] = v_out

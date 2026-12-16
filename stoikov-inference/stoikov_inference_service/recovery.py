@@ -101,6 +101,13 @@ class RecoveryController:
         with self._lock:
             if new_state is self._state:
                 return False
+            if (
+                not force
+                and new_state is RecoveryState.HEALTHY
+                and self._state in {RecoveryState.DEGRADED, RecoveryState.RESOURCE_PRESSURE, RecoveryState.FALLBACK_ACTIVE}
+                and self._in_hysteresis()
+            ):
+                return False
             if not force and new_state not in _ALLOWED.get(self._state, set()):
                 logger.warning(
                     "recovery_transition_rejected",

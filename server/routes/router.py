@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import List, Union
+from typing import List, Literal, Union
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -17,22 +17,22 @@ _cluster_router = PrefixAwareClusterRouter()
 class RegisterNodeRequest(BaseModel):
     node_id: str = Field(..., min_length=1, max_length=128)
     url: str = Field(..., min_length=1, max_length=512)
-    role: str = Field(default="both")
-    gpu_name: str = Field(default="")
-    vram_util: float = Field(default=0.0, ge=0.0, le=1.0)
-    queue_depth: int = Field(default=0, ge=0)
+    role: Literal["both", "prefill", "decode"] = Field(default="both")
+    gpu_name: str = Field(default="", max_length=128)
+    vram_util: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    queue_depth: int = Field(default=0, ge=0, le=100000)
 
 
 class HeartbeatRequest(BaseModel):
     node_id: str = Field(..., min_length=1, max_length=128)
-    vram_util: float = Field(..., ge=0.0, le=1.0)
-    queue_depth: int = Field(default=0, ge=0)
+    vram_util: float = Field(..., ge=0.0, le=1.0, allow_inf_nan=False)
+    queue_depth: int = Field(default=0, ge=0, le=100000)
     healthy: bool = Field(default=True)
 
 
 class RouteRequest(BaseModel):
-    prefix: Union[str, List[int]]
-    role: str = Field(default="both")
+    prefix: Union[str, List[int]] = Field(..., max_length=16384)
+    role: Literal["both", "prefill", "decode"] = Field(default="both")
 
 
 @router.post("/nodes/register")

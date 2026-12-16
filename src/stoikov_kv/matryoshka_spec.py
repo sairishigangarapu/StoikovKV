@@ -187,10 +187,31 @@ def matryoshka_speculative_generate(
         raise ValueError(f"Prompt must contain at least 2 tokens, got {prompt_len}")
 
     gamma_spec = max(1, int(gamma_spec))
-    draft_atoms = max(1, min(int(draft_atoms), int(verify_atoms)))
-    verify_atoms = max(1, int(verify_atoms))
+    s_cap = int(getattr(cache, "s_budget", int(verify_atoms)))
+    verify_atoms = max(1, min(int(verify_atoms), s_cap))
+    draft_atoms = max(1, min(int(draft_atoms), verify_atoms))
     max_new_tokens = max(1, int(max_new_tokens))
     cache.max_rollback_window = max(int(getattr(cache, "max_rollback_window", 32)), gamma_spec + 4)
+
+    # Detect once whether model.forward accepts custom `return_all_logits` kwarg (standard HF models do not)
+    import inspect
+
+    try:
+        _fwd_params = inspect.signature(model.forward).parameters
+        _supports_return_all_logits = "return_all_logits" in _fwd_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _fwd_params.values()
+        )
+    except (TypeError, ValueError):
+        _supports_return_all_logits = False
+
+    # Normalize eos_token_id (int or list[int] on Llama-3 / Qwen2.5-Instruct) into a set[int]
+    _raw_eos = getattr(getattr(model, "config", None), "eos_token_id", None)
+    if _raw_eos is None:
+        eos_ids: set[int] = set()
+    elif isinstance(_raw_eos, (list, tuple, set)):
+        eos_ids = {int(x) for x in _raw_eos if x is not None}
+    else:
+        eos_ids = {int(_raw_eos)}
 
     was_training = model.training
     model.eval()
@@ -288,13 +309,15 @@ def matryoshka_speculative_generate(
 
                 verify_inp = torch.cat([last_token] + draft_ids_fast, dim=1)  # [1, n_draft + 1]
                 bytes_before_v = cache.cumulative_bytes_read
-                out_p = model(
-                    input_ids=verify_inp,
-                    past_key_values=cache,
-                    use_cache=True,
-                    output_attentions=False,
-                    return_all_logits=True,
-                )
+                verify_kwargs: Dict[str, Any] = {
+                    "input_ids": verify_inp,
+                    "past_key_values": cache,
+                    "use_cache": True,
+                    "output_attentions": False,
+                }
+                if _supports_return_all_logits:
+                    verify_kwargs["return_all_logits"] = True
+                out_p = model(**verify_kwargs)
                 verify_step_bytes = int(cache.cumulative_bytes_read - bytes_before_v)
                 decode_bytes_read_total += verify_step_bytes
                 verify_passes += 1
@@ -308,7 +331,6 @@ def matryoshka_speculative_generate(
 
                 n_accepted_this_pass = 0
                 rejected = False
-                eos_id = getattr(getattr(model, "config", None), "eos_token_id", None)
                 for j in range(n_draft):
                     total_drafted += 1
                     if d_cpu[j] == p_cpu[j]:
@@ -316,8 +338,9 @@ def matryoshka_speculative_generate(
                         total_accepted_from_draft += 1
                         expected_alpha_sum += 1.0
                         n_accepted_this_pass += 1
-                        if eos_id is not None and int(d_cpu[j]) == int(eos_id):
+                        if eos_ids and int(d_cpu[j]) in eos_ids:
                             cache.crop(base_cache_len + j + 1)
+                            last_token = draft_ids_fast[j]
                             rejected = True
                             break
                     else:
@@ -351,7 +374,7 @@ def matryoshka_speculative_generate(
                 standard_fp16_decode_bytes_total += fp16_step_bytes
                 approx_ratio = verify_step_bytes / max(1, new_total_len * per_tok_fp16)
                 standard_verify_decode_bytes_total += int(approx_ratio * fp16_step_bytes)
-                if eos_id is not None and generated_tokens and generated_tokens[-1] == int(eos_id):
+                if eos_ids and generated_tokens and generated_tokens[-1] in eos_ids:
                     break
                 continue
 
@@ -432,13 +455,15 @@ def matryoshka_speculative_generate(
             verify_inp = torch.cat([last_token] + draft_ids, dim=1)  # [1, n_draft + 1]
 
             bytes_before_v = cache.cumulative_bytes_read
-            out_p = model(
-                input_ids=verify_inp,
-                past_key_values=cache,
-                use_cache=True,
-                output_attentions=False,
-                return_all_logits=True,
-            )
+            verify_kwargs_s: Dict[str, Any] = {
+                "input_ids": verify_inp,
+                "past_key_values": cache,
+                "use_cache": True,
+                "output_attentions": False,
+            }
+            if _supports_return_all_logits:
+                verify_kwargs_s["return_all_logits"] = True
+            out_p = model(**verify_kwargs_s)
             verify_step_bytes = int(cache.cumulative_bytes_read - bytes_before_v)
             decode_bytes_read_total += verify_step_bytes
             verify_passes += 1
@@ -634,7 +659,7 @@ def matryoshka_speculative_generate(
     # fetch of the remaining `(verify_atoms - draft_atoms)` atoms, amortized over `avg_tokens_per_cycle`.
     cycle_hbm_bytes = (
         gamma_spec * (fixed_step_bytes + draft_lex_bytes) + verify_delta_lex_bytes
-    ) / float(max(1, gamma_spec))
+    ) / float(max(1.0, avg_tokens_per_cycle))
     effective_kv_bytes_per_token = float(cycle_hbm_bytes)
     standard_lexico_decode_bytes_per_token = float(fixed_step_bytes + full_verify_lex_bytes)
 

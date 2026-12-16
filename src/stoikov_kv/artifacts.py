@@ -96,8 +96,12 @@ def create_mock_artifacts(
 
     try:
         for l_idx in range(num_layers):
-            attn = getattr(layers[l_idx], "self_attn", None) or getattr(layers[l_idx], "attn", None)
-            if hasattr(attn, "q_proj") and hasattr(attn, "k_proj") and hasattr(attn, "v_proj"):
+            attn = (
+                getattr(layers[l_idx], "self_attn", None)
+                or getattr(layers[l_idx], "attn", None)
+                or getattr(layers[l_idx], "mixer", None)
+            )
+            if attn is not None and hasattr(attn, "q_proj") and hasattr(attn, "k_proj") and hasattr(attn, "v_proj"):
                 handles.append(
                     attn.q_proj.register_forward_hook(_make_hook(q_captured, l_idx, num_q_heads, True))
                 )
@@ -128,11 +132,13 @@ def create_mock_artifacts(
         was_training = model.training
         model.eval()
         try:
-            _ = model(input_ids=input_ids, output_attentions=False, use_cache=False)
-        except TypeError:
-            _ = model(input_ids=input_ids)
-        if was_training:
-            model.train()
+            try:
+                _ = model(input_ids=input_ids, output_attentions=False, use_cache=False)
+            except TypeError:
+                _ = model(input_ids=input_ids)
+        finally:
+            if was_training:
+                model.train()
     finally:
         for h in handles:
             h.remove()
@@ -155,7 +161,7 @@ def create_mock_artifacts(
     head_entropy = torch.zeros((num_layers, num_kv_heads), dtype=torch.float32, device=device)
     retrieval_Proxy = torch.zeros((num_layers, num_kv_heads), dtype=torch.float32, device=device)
 
-    eye_atoms = torch.eye(dict_atoms, dtype=torch.float32, device=device)
+    eye_dim = torch.eye(head_dim, dtype=torch.float32, device=device)
     gen_dev = torch.Generator(device="cpu").manual_seed(int(seed) + 101)
 
     for l_idx in range(num_layers):
@@ -172,28 +178,26 @@ def create_mock_artifacts(
                 .reshape(num_kv_heads, bsz * slen * q_per_kv, head_dim)
                 .float()
             )
-            for h_kv in range(num_kv_heads):
-                mat_q = q_grouped[h_kv]
-                mat_q = torch.nan_to_num(mat_q, nan=0.0, posinf=0.0, neginf=0.0)
-                try:
-                    _, s_vals, Vh = torch.linalg.svd(mat_q, full_matrices=False)
-                except RuntimeError:
-                    _, s_vals, Vh = torch.linalg.svd(mat_q.cpu(), full_matrices=False)
-                    s_vals = s_vals.to(device)
-                    Vh = Vh.to(device)
-                basis = Vh[:eff_rank, :].T
-                # Deterministic sign canonicalization
-                max_idx = torch.argmax(basis.abs(), dim=0, keepdim=True)
-                signs = torch.sign(torch.gather(basis, 0, max_idx))
-                signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-                basis = basis * signs
-                U_Q[l_idx, h_kv] = basis.to(dtype=model_dtype)
+            q_grouped = torch.nan_to_num(q_grouped, nan=0.0, posinf=0.0, neginf=0.0)
+            # Batched per-layer SVD across all num_kv_heads (eliminates 384+ serial kernel launches & .item() syncs)
+            try:
+                _, s_vals, Vh = torch.linalg.svd(q_grouped, full_matrices=False)
+            except RuntimeError:
+                _, s_vals, Vh = torch.linalg.svd(q_grouped.cpu(), full_matrices=False)
+                s_vals = s_vals.to(device)
+                Vh = Vh.to(device)
+            # Vh: [num_kv_heads, r_full, head_dim] -> basis: [num_kv_heads, head_dim, eff_rank]
+            basis = Vh[:, :eff_rank, :].transpose(-1, -2)
+            max_idx = torch.argmax(basis.abs(), dim=1, keepdim=True)
+            signs = torch.sign(torch.gather(basis, 1, max_idx))
+            signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+            basis = basis * signs
+            U_Q[l_idx] = basis.to(dtype=model_dtype)
 
-                # Proxy spectral entropy from singular value concentration
-                p_sv = (s_vals ** 2) / (torch.sum(s_vals ** 2) + 1e-8)
-                ent = -torch.sum(p_sv * torch.log(p_sv.clamp_min(1e-12)))
-                head_entropy[l_idx, h_kv] = ent
-                retrieval_Proxy[l_idx, h_kv] = float(s_vals[0].item())
+            sv_sq = s_vals.square()
+            p_sv = sv_sq / (sv_sq.sum(dim=-1, keepdim=True) + 1e-8)
+            head_entropy[l_idx] = -torch.sum(p_sv * torch.log(p_sv.clamp_min(1e-12)), dim=-1)
+            retrieval_Proxy[l_idx] = s_vals[:, 0]
 
         if k_t is not None and v_t is not None:
             kv_samples = torch.cat(
@@ -224,8 +228,10 @@ def create_mock_artifacts(
             ).to(device)
             D_l = F.normalize(rand_atoms, p=2.0, dim=0, eps=1e-8)
 
-        gram = D_l.T @ D_l + float(ridge_lambda2) * eye_atoms
-        W_l = torch.linalg.solve(gram, D_l.T)
+        # Dual Woodbury ridge solve: (D^T D + lam I)^-1 D^T == D^T (D D^T + lam I)^-1
+        # Solves [head_dim, head_dim] (e.g. 64..128) instead of [dict_atoms, dict_atoms] (1024): 500x-4000x fewer FLOPs.
+        gram_dual = D_l @ D_l.T + float(ridge_lambda2) * eye_dim
+        W_l = torch.linalg.solve(gram_dual, D_l).T
         D[l_idx] = D_l.to(dtype=model_dtype)
         W_ridge[l_idx] = W_l.to(dtype=model_dtype)
 
@@ -323,51 +329,71 @@ def load_or_create_artifacts(
                 validate_safe_path(alt)
                 resolved_path = alt
 
-    if resolved_path and os.path.exists(resolved_path):
-        loaded = safe_torch_load(resolved_path, map_location=device)
-        if not isinstance(loaded, dict):
-            raise ValueError("Invalid calibrated artifacts format: expected dictionary.")
-        u_q = loaded.get("U_Q")
-        d_mat = loaded.get("D")
-        w_mat = loaded.get("W_ridge")
-        roles_t = loaded.get("head_roles")
-        if (
-            isinstance(u_q, torch.Tensor)
-            and isinstance(d_mat, torch.Tensor)
-            and isinstance(w_mat, torch.Tensor)
-            and isinstance(roles_t, torch.Tensor)
-            and u_q.ndim == 4
-            and u_q.shape[0] == dims["num_layers"]
-            and u_q.shape[1] == dims["num_kv_heads"]
-            and u_q.shape[2] == dims["head_dim"]
-            and roles_t.shape == (dims["num_layers"], dims["num_kv_heads"])
-        ):
-            if not (torch.isfinite(u_q).all() and torch.isfinite(d_mat).all() and torch.isfinite(w_mat).all()):
-                raise ValueError("Calibrated artifacts contain non-finite NaN/Inf tensor values.")
-            roles_long = roles_t.to(dtype=torch.long)
-            if int(roles_long.min().item()) < 0 or int(roles_long.max().item()) > 3:
-                raise ValueError("Calibrated head_roles contain invalid tier role IDs outside [0, 3].")
-            frame = str(loaded.get("dict_key_frame", "post_rope"))
-            if frame not in ("pre_rope", "post_rope"):
-                raise ValueError(f"Invalid dict_key_frame {frame!r}; expected 'pre_rope' or 'post_rope'.")
-            rope_theta = float(
-                loaded.get("rope_theta", getattr(cfg_eff, "rope_theta", 1000000.0))
-            )
-            if not math.isfinite(rope_theta) or rope_theta <= 0.0 or rope_theta > 1e10:
-                raise ValueError(f"Invalid rope_theta {rope_theta!r} in calibrated artifacts.")
-            return {
-                "U_Q": u_q.to(device=device, dtype=dtype),
-                "head_roles": roles_long.to(device=device),
-                "D": d_mat.to(device=device, dtype=dtype),
-                "W_ridge": w_mat.to(device=device, dtype=dtype),
-                "head_entropy": loaded.get(
-                    "head_entropy",
-                    torch.zeros((dims["num_layers"], dims["num_kv_heads"]), device=device),
-                ).to(device=device),
-                "is_mock": bool(loaded.get("is_mock", False)),
-                "dict_key_frame": frame,
-                "rope_theta": rope_theta,
-            }
+    if resolved_path:
+        try:
+            loaded = safe_torch_load(resolved_path, map_location=device)
+        except FileNotFoundError:
+            loaded = None
+        if loaded is not None:
+            if not isinstance(loaded, dict):
+                raise ValueError("Invalid calibrated artifacts format: expected dictionary.")
+            u_q = loaded.get("U_Q")
+            d_mat = loaded.get("D")
+            w_mat = loaded.get("W_ridge")
+            roles_t = loaded.get("head_roles")
+            n_layers = dims["num_layers"]
+            n_kv = dims["num_kv_heads"]
+            h_dim = dims["head_dim"]
+            if (
+                isinstance(u_q, torch.Tensor)
+                and isinstance(d_mat, torch.Tensor)
+                and isinstance(w_mat, torch.Tensor)
+                and isinstance(roles_t, torch.Tensor)
+                and u_q.ndim == 4
+                and u_q.shape[0] == n_layers
+                and u_q.shape[1] == n_kv
+                and u_q.shape[2] == h_dim
+                and u_q.shape[3] >= 1
+                and d_mat.ndim == 3
+                and d_mat.shape[0] == n_layers
+                and d_mat.shape[1] == h_dim
+                and d_mat.shape[2] >= 1
+                and w_mat.ndim == 3
+                and w_mat.shape == (n_layers, d_mat.shape[2], h_dim)
+                and roles_t.shape == (n_layers, n_kv)
+            ):
+                if not (torch.isfinite(u_q).all() and torch.isfinite(d_mat).all() and torch.isfinite(w_mat).all()):
+                    raise ValueError("Calibrated artifacts contain non-finite NaN/Inf tensor values.")
+                roles_long = roles_t.to(dtype=torch.long)
+                if int(roles_long.min().item()) < 0 or int(roles_long.max().item()) > 3:
+                    raise ValueError("Calibrated head_roles contain invalid tier role IDs outside [0, 3].")
+                raw_ent = loaded.get("head_entropy")
+                if raw_ent is not None:
+                    if not isinstance(raw_ent, torch.Tensor) or raw_ent.shape != (n_layers, n_kv):
+                        raise ValueError("Calibrated head_entropy has invalid type or shape.")
+                    if not torch.isfinite(raw_ent).all():
+                        raise ValueError("Calibrated head_entropy contains non-finite values.")
+                    head_ent = raw_ent.to(device=device)
+                else:
+                    head_ent = torch.zeros((n_layers, n_kv), device=device)
+                frame = str(loaded.get("dict_key_frame", "post_rope"))
+                if frame not in ("pre_rope", "post_rope"):
+                    raise ValueError(f"Invalid dict_key_frame {frame!r}; expected 'pre_rope' or 'post_rope'.")
+                rope_theta = float(
+                    loaded.get("rope_theta", getattr(cfg_eff, "rope_theta", 1000000.0))
+                )
+                if not math.isfinite(rope_theta) or rope_theta <= 0.0 or rope_theta > 1e10:
+                    raise ValueError(f"Invalid rope_theta {rope_theta!r} in calibrated artifacts.")
+                return {
+                    "U_Q": u_q.to(device=device, dtype=dtype),
+                    "head_roles": roles_long.to(device=device),
+                    "D": d_mat.to(device=device, dtype=dtype),
+                    "W_ridge": w_mat.to(device=device, dtype=dtype),
+                    "head_entropy": head_ent,
+                    "is_mock": bool(loaded.get("is_mock", False)),
+                    "dict_key_frame": frame,
+                    "rope_theta": rope_theta,
+                }
 
     if str(getattr(model.config, "model_type", "")).lower() == "inkling2_loop":
         from .inkling_engine import build_or_load_inkling_artifacts

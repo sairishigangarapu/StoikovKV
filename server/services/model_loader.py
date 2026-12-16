@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 from pathlib import Path
 
 import torch
@@ -24,36 +25,42 @@ from server.config import model_config, cache_config
 _model = None
 _tokenizer = None
 _artifacts = None
+_load_lock = threading.Lock()
+
 
 def load_model_and_tokenizer():
     global _model, _tokenizer, _artifacts
-    
+
     if _model is not None:
         return _model, _tokenizer, _artifacts
-    
-    device = model_config.device if (model_config.device != "cuda" or torch.cuda.is_available()) else "cpu"
-    dtype = torch.float16 if model_config.dtype == "float16" else torch.bfloat16
-    force_fallback = os.environ.get("STOIKOV_FORCE_FALLBACK", "").strip() == "1"
-    has_local_checkpoint = os.path.isdir(model_config.name)
-    use_real = bool(
-        not force_fallback
-        and model_config.use_real_model
-        and (has_local_checkpoint or os.environ.get("STOIKOV_USE_REAL_MODEL", "").strip() == "1")
-    )
 
-    model, tokenizer = load_engine_model(
-        model_name=model_config.name,
-        device=device,
-        dtype=dtype,
-        use_real_model=use_real,
-        trust_remote_code=model_config.trust_remote_code,
-    )
+    with _load_lock:
+        if _model is not None:
+            return _model, _tokenizer, _artifacts
 
-    _artifacts = load_or_create_artifacts(model, artifacts_path=str(ARTIFACTS_PATH), tokenizer=tokenizer)
+        device = model_config.device if (model_config.device != "cuda" or torch.cuda.is_available()) else "cpu"
+        dtype = torch.float16 if model_config.dtype == "float16" else torch.bfloat16
+        force_fallback = os.environ.get("STOIKOV_FORCE_FALLBACK", "").strip() == "1"
+        has_local_checkpoint = os.path.isdir(model_config.name)
+        use_real = bool(
+            not force_fallback
+            and model_config.use_real_model
+            and (has_local_checkpoint or os.environ.get("STOIKOV_USE_REAL_MODEL", "").strip() == "1")
+        )
 
-    _model = model
-    _tokenizer = tokenizer
-    return model, tokenizer, _artifacts
+        model, tokenizer = load_engine_model(
+            model_name=model_config.name,
+            device=device,
+            dtype=dtype,
+            use_real_model=use_real,
+            trust_remote_code=model_config.trust_remote_code,
+        )
+
+        _artifacts = load_or_create_artifacts(model, artifacts_path=str(ARTIFACTS_PATH), tokenizer=tokenizer)
+
+        _model = model
+        _tokenizer = tokenizer
+        return model, tokenizer, _artifacts
 
 def create_cache_factory():
     model, tokenizer, artifacts = load_model_and_tokenizer()

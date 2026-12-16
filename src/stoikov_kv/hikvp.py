@@ -800,7 +800,12 @@ class HierarchicalKVHeadIndex:
         elif self._batch_size is None:
             self._index_device = in_device
 
-        self._batch_size = int(k_pre.shape[0])
+        in_bsz = int(k_pre.shape[0])
+        if self._batch_size is not None and in_bsz != self._batch_size:
+            raise ValueError(
+                f"Inconsistent batch_size in append_pre_rope: expected {self._batch_size}, got {in_bsz}."
+            )
+        self._batch_size = in_bsz
         store_dtype = torch.float16 if _is_cuda_device(in_device) else k_pre.dtype
         self._storage_dtype = store_dtype
 
@@ -1192,6 +1197,11 @@ class HierarchicalKVHeadIndex:
                 v_parts.append(v_proxy)
                 pos_parts.append(pos_proxy)
         else:
+            # Synchronize any pending async prefetch BEFORE reading from self.lru_cache to avoid
+            # CUDA cross-stream data races on DMA-in-flight tensors.
+            if self._pending_prefetch_event is not None and _is_cuda_device(dev):
+                torch.cuda.current_stream(dev).wait_event(self._pending_prefetch_event)
+                self._pending_prefetch_event = None
             winning_pages = self.prune_page_ids(
                 query_pre_rope, top_k_pages=top_k_pages
             )
@@ -1491,7 +1501,7 @@ class HierarchicalKVHeadIndex:
                 str(cfg_dict["mmap_dir"]), extra_roots=allowed_mmap_roots
             )
         config = HiKVPConfig(**cfg_dict)
-        if not (1 <= int(config.page_size) <= 65536 and 2 <= int(config.inter_fanout) <= 4096):
+        if not (1 <= int(config.page_size) <= 65536 and 1 <= int(config.inter_fanout) <= 4096):
             raise ValueError("Unsafe HiKVPConfig bounds in deserialized state_dict.")
         head_dim = int(state["head_dim"])
         if not (1 <= head_dim <= 2048):
@@ -1930,8 +1940,9 @@ class SharedColdTierStore:
     safely publish and warm-load shared prefix pages without partial writes or pickle RCE.
     """
 
-    def __init__(self, root_dir: Union[str, Path]) -> None:
+    def __init__(self, root_dir: Union[str, Path], max_page_bytes: int = 64 * 1024 * 1024) -> None:
         self.root_dir = validate_safe_path(Path(root_dir).resolve(), reject_parent_traversal=True)
+        self.max_page_bytes = max(1024, int(max_page_bytes))
         secure_makedirs(self.root_dir)
 
     def _key_path(self, prefix_hash: str, layer_idx: int, head_idx: int) -> Path:
@@ -1976,8 +1987,11 @@ class SharedColdTierStore:
         target = self._key_path(prefix_hash, layer_idx, head_idx)
         if not target.is_file() or target.is_symlink():
             return None
+        fsize = target.stat().st_size
+        if fsize > self.max_page_bytes:
+            raise ValueError(f"Cold-tier page {target.name} exceeds max_page_bytes ({fsize} > {self.max_page_bytes})")
         raw = target.read_bytes()
-        _, tensors, meta = decode_kv_packet(raw, device=device)
+        _, tensors, meta = decode_kv_packet(raw, device=device, max_packet_bytes=self.max_page_bytes)
         return tensors["k"], tensors["v"], tensors.get("pos"), meta
 
     def list_keys(self) -> List[str]:

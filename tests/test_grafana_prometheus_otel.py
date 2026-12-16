@@ -117,7 +117,10 @@ def test_official_pynvml_hardware_telemetry_ground_truth():
         pytest.skip("CUDA GPU required for live NVML verification")
     import pynvml
 
-    pynvml.nvmlInit()
+    try:
+        pynvml.nvmlInit()
+    except pynvml.NVMLError_LibRmVersionMismatch:
+        pytest.skip("Host NVIDIA driver updated in background (reboot required for NVML/RM match)")
     try:
         gpu_count = int(pynvml.nvmlDeviceGetCount())
         nvml_total_mb = 0.0

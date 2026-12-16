@@ -405,6 +405,79 @@ class TestSecurityHardening(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_09_cluster_transport_ssrf_dos_and_cold_tier_hardening(self) -> None:
+        import socket as _sock
+        from stoikov_kv.cluster_router import PrefixAwareClusterRouter
+        from stoikov_kv.hikvp import SharedColdTierStore
+        from stoikov_kv.kv_transport import KVTransportClient, KVTransportServer, decode_kv_packet, encode_kv_packet
+
+        # 1. Cluster router SSRF + max_nodes flood protection
+        router = PrefixAwareClusterRouter(max_nodes=2)
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal/computeMetadata/v1",
+            "javascript:alert(1)",
+        ):
+            with self.assertRaises(ValueError):
+                router.register_node("evil", bad_url)
+        router.register_node("n1", "http://10.0.0.1:8000")
+        router.register_node("n2", "http://10.0.0.2:8000")
+        with self.assertRaises(ValueError):
+            router.register_node("n3", "http://10.0.0.3:8000")
+
+        # 2. KVTransportServer auth + LRU cap + Slowloris isolation + max_packet_bytes cap
+        srv = KVTransportServer(host="127.0.0.1", port=0, max_entries=2, conn_timeout_s=1.0, auth_token="s3cr3t")
+        try:
+            t = torch.randn(4, 16, dtype=torch.float16)
+            srv.put_kv("req-1", {"k": t})
+            srv.put_kv("req-2", {"k": t})
+            srv.put_kv("req-3", {"k": t})  # evicts req-1 via LRU
+
+            # Stalled Slowloris socket must NOT block a legitimate peer
+            stalled = _sock.create_connection(("127.0.0.1", srv.port), timeout=2.0)
+            try:
+                stalled.sendall(b"\x01")  # incomplete 4-byte length prefix
+                # Unauthenticated / wrong-token client is rejected
+                bad_cli = KVTransportClient("127.0.0.1", srv.port, timeout_s=2.0, auth_token="wrong")
+                with self.assertRaises(KeyError):
+                    bad_cli.fetch_kv("req-3")
+                # Authenticated client succeeds immediately despite stalled peer
+                good_cli = KVTransportClient("127.0.0.1", srv.port, timeout_s=2.0, auth_token="s3cr3t")
+                rid, tensors, _ = good_cli.fetch_kv("req-3")
+                self.assertEqual(rid, "req-3")
+                self.assertTrue(torch.equal(tensors["k"], t))
+                # Evicted entry req-1 is gone
+                with self.assertRaises(KeyError):
+                    good_cli.fetch_kv("req-1")
+            finally:
+                stalled.close()
+
+            # Oversized packet rejected by decode_kv_packet
+            pkt = encode_kv_packet("req-big", {"k": torch.randn(64, 64, dtype=torch.float16)})
+            with self.assertRaises(ValueError):
+                decode_kv_packet(pkt, max_packet_bytes=128)
+        finally:
+            srv.close()
+
+        # 3. SharedColdTierStore oversized file protection
+        with tempfile.TemporaryDirectory() as td:
+            cold = SharedColdTierStore(td, max_page_bytes=1024)
+            big_k = torch.randn(1, 64, 64, dtype=torch.float16)
+            cold.put_page("abc123", 0, 0, big_k, big_k)
+            with self.assertRaises(ValueError):
+                cold.get_page("abc123", 0, 0)
+
+        # 4. Deployment hardening invariants (non-root Dockerfile + loopback-bound non-Admin Grafana)
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        df = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("USER stoikov", df)
+        dc = (repo_root / "docker-compose.cluster.yml").read_text(encoding="utf-8")
+        self.assertNotIn('GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"', dc)
+        self.assertIn("127.0.0.1:3000:3000", dc)
+
 
 if __name__ == "__main__":
     unittest.main()

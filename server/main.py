@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import hmac
 import json
-from typing import Dict, Tuple
+from typing import Dict
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -70,7 +70,14 @@ class SecurityGuardASGIMiddleware:
             await self.app(scope, receive, send)
             return
 
-        hdrs: Dict[bytes, bytes] = {k.lower(): v for k, v in scope.get("headers", ())}
+        raw_headers = scope.get("headers", ())
+        hdrs: Dict[bytes, bytes] = {}
+        for k_raw, v_raw in raw_headers:
+            k_low = k_raw.lower()
+            if k_low in (b"host", b"content-length") and k_low in hdrs:
+                await self._send_json_error(send, 400, f"Duplicate {k_low.decode('ascii')} header rejected.")
+                return
+            hdrs[k_low] = v_raw
         method: str = scope.get("method", "GET").upper()
         path: str = (scope.get("path") or "/").rstrip("/") or "/"
 
@@ -82,7 +89,7 @@ class SecurityGuardASGIMiddleware:
 
         # 2. Cross-origin CSRF check on state-changing requests
         origin_hdr = hdrs.get(b"origin", b"").decode("latin-1").strip()
-        if origin_hdr and method in ("POST", "DELETE"):
+        if origin_hdr and method in ("POST", "PUT", "PATCH", "DELETE"):
             allowed = set(server_config.cors_origins)
             if "*" not in allowed and origin_hdr.rstrip("/") not in {o.rstrip("/") for o in allowed}:
                 await self._send_json_error(send, 403, "Cross-origin request rejected.")
@@ -166,6 +173,14 @@ async def _lifespan(application: FastAPI):
         yield
     finally:
         print("[Server] Shutting down...")
+        try:
+            otel_router._producer.close()
+        except Exception:
+            pass
+        try:
+            cache_manager.clear_all()
+        except Exception:
+            pass
 
 
 app = FastAPI(

@@ -20,6 +20,7 @@ Usage with vLLM AsyncEngineArgs:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
@@ -66,11 +67,11 @@ class StoikovKVConnector(KVConnectorBase_V1):
     ) -> None:
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
         extra = getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
-        self.keep_ratio: float = float(extra.get("keep_ratio", 0.30))
-        self.max_tier_entries: int = int(extra.get("max_tier_entries", 64))
+        self.keep_ratio: float = max(0.01, min(1.0, float(extra.get("keep_ratio", 0.30))))
+        self.max_tier_entries: int = max(1, int(extra.get("max_tier_entries", 64)))
 
-        # Scheduler-side index of prefix hashes stored in StoikovKV compressed tier
-        self._known_prefixes: Dict[str, int] = {}
+        # Scheduler-side bounded LRU index of prefix hashes stored in StoikovKV compressed tier
+        self._known_prefixes: "OrderedDict[str, int]" = OrderedDict()
         self._pending_allocs: Dict[str, StoikovRequestMeta] = {}
 
         # Worker-side compressed KV tier & dedicated async CUDA offload stream
@@ -79,6 +80,7 @@ class StoikovKVConnector(KVConnectorBase_V1):
         self._offload_stream: Optional[torch.cuda.Stream] = (
             torch.cuda.Stream() if torch.cuda.is_available() else None
         )
+        self._last_offload_event: Optional[torch.cuda.Event] = None
         self.total_fp16_bytes_seen: int = 0
         self.total_compressed_bytes_stored: int = 0
         self.saved_layers_count: int = 0
@@ -126,10 +128,14 @@ class StoikovKVConnector(KVConnectorBase_V1):
         except Exception:
             block_ids = []
 
-        # Only offload once per unique prefix hash to avoid redundant CPU copies
+        # Only offload once per unique prefix hash (bounded LRU prevents unbounded RAM growth)
         need_save = phash not in self._known_prefixes and len(block_ids) > 0
         if need_save:
             self._known_prefixes[phash] = num_toks
+            while len(self._known_prefixes) > self.max_tier_entries:
+                self._known_prefixes.popitem(last=False)
+        elif phash in self._known_prefixes:
+            self._known_prefixes.move_to_end(phash)
         self._pending_allocs[req_id] = StoikovRequestMeta(
             request_id=req_id,
             prefix_hash=phash,
@@ -192,20 +198,24 @@ class StoikovKVConnector(KVConnectorBase_V1):
                     self._offload_stream.wait_stream(main_stream)
                     kv_layer.record_stream(self._offload_stream)
 
-                def _compress_and_offload() -> Tuple[torch.Tensor, torch.Tensor, int]:
+                def _compress_and_offload(block_ids: List[int] = req.block_ids) -> Tuple[torch.Tensor, torch.Tensor, int]:
                     max_blk = kv_layer.shape[1] if kv_layer.ndim >= 2 else 0
-                    valid_ids = [b for b in req.block_ids if 0 <= b < max_blk]
+                    valid_ids = [b for b in block_ids if 0 <= b < max_blk]
                     if not valid_ids:
                         return torch.empty(0), torch.empty(0), 0
                     idx_t = torch.tensor(valid_ids, device=kv_layer.device, dtype=torch.long)
                     sub = kv_layer.index_select(1, idx_t)
                     fp16_eq = int(sub.numel() * 2)
-                    flat = sub.float().reshape(2, -1, sub.shape[-1])
+                    # Avoid upcasting entire KV block to FP32: compute norms directly in FP32 and only upcast kept subset
+                    flat = sub.reshape(2, -1, sub.shape[-1])
                     n_tok = flat.shape[1]
                     k_keep = max(1, int(n_tok * self.keep_ratio))
-                    scores = flat[0].norm(dim=-1) * flat[1].norm(dim=-1)
+                    scores = (
+                        torch.linalg.vector_norm(flat[0], ord=2, dim=-1, dtype=torch.float32)
+                        * torch.linalg.vector_norm(flat[1], ord=2, dim=-1, dtype=torch.float32)
+                    )
                     top_idx = scores.topk(k_keep, largest=True).indices
-                    kept = flat.index_select(1, top_idx)
+                    kept = flat.index_select(1, top_idx).float()
                     scale = kept.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0
                     q_i8 = (kept / scale).round().clamp(-127, 127).to(torch.int8).to("cpu", non_blocking=True)
                     sc_f16 = scale.to(torch.float16).to("cpu", non_blocking=True)
@@ -214,6 +224,9 @@ class StoikovKVConnector(KVConnectorBase_V1):
                 if stream_ctx is not None:
                     with stream_ctx:
                         q_int8, scale_fp16, fp16_equiv_bytes = _compress_and_offload()
+                    ev = torch.cuda.Event()
+                    ev.record(self._offload_stream)
+                    self._last_offload_event = ev
                 else:
                     q_int8, scale_fp16, fp16_equiv_bytes = _compress_and_offload()
 
@@ -228,4 +241,6 @@ class StoikovKVConnector(KVConnectorBase_V1):
                 continue
 
     def wait_for_save(self) -> None:
-        return None
+        if self._last_offload_event is not None:
+            self._last_offload_event.synchronize()
+            self._last_offload_event = None

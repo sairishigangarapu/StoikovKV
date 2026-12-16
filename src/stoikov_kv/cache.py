@@ -37,6 +37,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import threading
 import types
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -75,6 +76,7 @@ from .hikvp import (
 from .triton_kernels import (
     can_use_triton,
     triton_fused_kv_lexico_materialize,
+    triton_fused_lexico_sdpa,
     triton_fused_write_probe,
 )
 
@@ -211,16 +213,27 @@ from .controller import (
 ROLE_QUANT_LOWBIT: int = 3
 
 
+def _lowbit_group_slices(d_head: int) -> Tuple[slice, slice, slice]:
+    """Computes 3 balanced channel group slices for any head_dim divisible by 4 (exact [0:44, 44:88, 88:128] for d=128)."""
+    if d_head < 4 or (d_head % 4) != 0:
+        raise ValueError(f"2-bit lowbit quantization requires head_dim >= 4 and divisible by 4, got {d_head}.")
+    if d_head == 128:
+        return (slice(0, 44), slice(44, 88), slice(88, 128))
+    b1 = max(1, (d_head + 2) // 3)
+    b2 = max(b1 + 1, (2 * d_head + 2) // 3)
+    b2 = min(b2, d_head - 1) if d_head >= 3 else d_head
+    return (slice(0, b1), slice(b1, b2), slice(b2, d_head))
+
+
 def _quantize_lowbit_2bit(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Packs a `[B, T, 128]` FP16/FP32 vector into KIVI-style 2-bit asymmetric group-quantized format
-    (`G = 3` groups covering 128 channels -> `32` packed `uint8` bytes + `3` FP16 mins + `3` FP16 scales
-    = `44` physical bytes/vector, i.e., `17.19%` of FP16's `256` bytes/vector).
+    Packs a `[B, T, d_head]` FP16/FP32 vector into KIVI-style 2-bit asymmetric group-quantized format
+    (`G = 3` groups -> `d_head // 4` packed `uint8` bytes + `3` FP16 mins + `3` FP16 scales;
+    for `d_head = 128`: `44` physical bytes/vector, i.e., `17.19%` of FP16's `256` bytes/vector).
     """
     bsz, seq_len, d_head = x.shape
+    g_slices = _lowbit_group_slices(d_head)
     xf = x.float()
-    # Partition 128 channels into 3 groups: [0:44], [44:88], [88:128]
-    g_slices = (slice(0, 44), slice(44, 88), slice(88, d_head))
     mins = []
     scales = []
     codes = torch.empty((bsz, seq_len, d_head), dtype=torch.uint8, device=x.device)
@@ -235,7 +248,7 @@ def _quantize_lowbit_2bit(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, 
         scales.append(g_scale.to(torch.float16))
     q_min = torch.cat(mins, dim=-1)      # [B, T, 3] float16 (6 B)
     q_scale = torch.cat(scales, dim=-1)  # [B, T, 3] float16 (6 B)
-    # Pack 4 x 2-bit codes into 1 uint8 byte -> [B, T, 32] uint8 (32 B)
+    # Pack 4 x 2-bit codes into 1 uint8 byte -> [B, T, d_head // 4] uint8
     c4 = codes.view(bsz, seq_len, d_head // 4, 4)
     packed = c4[..., 0] | (c4[..., 1] << 2) | (c4[..., 2] << 4) | (c4[..., 3] << 6)
     return packed, q_min, q_scale
@@ -247,16 +260,16 @@ def _dequantize_lowbit_2bit(
     q_scale: torch.Tensor,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Unpacks `[B, T, 32]` 2-bit codes + `[B, T, 3]` FP16 `(q_min, q_scale)` back to `[B, T, 128]`."""
+    """Unpacks `[B, T, d_head // 4]` 2-bit codes + `[B, T, 3]` FP16 `(q_min, q_scale)` back to `[B, T, d_head]`."""
     bsz, seq_len, n_pack = packed.shape
     d_head = n_pack * 4
+    g_slices = _lowbit_group_slices(d_head)
     c0 = packed & 0x03
     c1 = (packed >> 2) & 0x03
     c2 = (packed >> 4) & 0x03
     c3 = (packed >> 6) & 0x03
     codes = torch.stack([c0, c1, c2, c3], dim=-1).view(bsz, seq_len, d_head).to(dtype)
     out = torch.empty((bsz, seq_len, d_head), dtype=dtype, device=packed.device)
-    g_slices = (slice(0, 44), slice(44, 88), slice(88, d_head))
     for g_idx, g_s in enumerate(g_slices):
         m_g = q_min[..., g_idx : g_idx + 1].to(dtype)
         s_g = q_scale[..., g_idx : g_idx + 1].to(dtype)
@@ -305,6 +318,16 @@ class _HeadTierState:
 
 
 _HF_SDPA_PATCHED: bool = False
+_HF_SDPA_PATCH_LOCK = threading.Lock()
+_FUSED_DECODE_TLS = threading.local()
+
+
+def _get_fused_decode_map() -> Dict[int, Dict[str, Any]]:
+    m = getattr(_FUSED_DECODE_TLS, "pending", None)
+    if m is None:
+        m = {}
+        _FUSED_DECODE_TLS.pending = m
+    return m
 
 
 def _ensure_hf_sdpa_compact_mask_support() -> bool:
@@ -321,6 +344,14 @@ def _ensure_hf_sdpa_compact_mask_support() -> bool:
     global _HF_SDPA_PATCHED
     if _HF_SDPA_PATCHED:
         return True
+    with _HF_SDPA_PATCH_LOCK:
+        if _HF_SDPA_PATCHED:
+            return True
+        return _install_hf_sdpa_patch()
+
+
+def _install_hf_sdpa_patch() -> bool:
+    global _HF_SDPA_PATCHED
     try:
         import transformers.integrations.sdpa_attention as hf_sdpa
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -337,6 +368,33 @@ def _ensure_hf_sdpa_compact_mask_support() -> bool:
             **kwargs: Any,
         ) -> Any:
             q_len = int(query.shape[-2])
+            if q_len == 1:
+                layer_idx = getattr(module, "layer_idx", None)
+                if layer_idx is not None:
+                    spec = _get_fused_decode_map().pop(int(layer_idx), None)
+                    if spec is not None and spec.get("local_k") is key:
+                        scaling = kwargs.get("scaling", getattr(module, "scaling", None))
+                        softcap = float(getattr(module, "attn_logit_softcapping", 0.0) or 0.0)
+                        sliding_win = int(getattr(module, "sliding_window", 0) or 0)
+                        out = triton_fused_lexico_sdpa(
+                            query,
+                            spec["k_idx"],
+                            spec["k_raw"],
+                            spec["k_sc"],
+                            spec["v_idx"],
+                            spec["v_raw"],
+                            spec["v_sc"],
+                            spec["d_layer_t"],
+                            local_k=spec["local_k"],
+                            local_v=spec["local_v"],
+                            active_atoms=spec["active_atoms"],
+                            rope_cos=spec["rope_cos"],
+                            rope_sin=spec["rope_sin"],
+                            sm_scale=float(scaling) if scaling is not None else None,
+                            logit_softcap=softcap,
+                            window_size=sliding_win,
+                        )
+                        return out.transpose(1, 2).contiguous(), None
             kv_len = int(key.shape[-2])
             if isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 4:
                 if attention_mask.shape[-1] > kv_len:
@@ -420,10 +478,25 @@ class StoikovKVCache(DynamicCache):
         use_speculative_encode: bool = False,
         speculative_residual_threshold: float = 0.45,
     ) -> None:
-        # Initialize HF DynamicCache with config=None so DynamicCache does not allocate
-        # duplicate uncompressed DynamicLayer objects across all layers.
-        super().__init__(config=None)
-        self.layers = []
+        # Detect hybrid Mamba-2 / SSM + Attention models (e.g. NVIDIA Nemotron-3-Nano / NemotronH,
+        # Jamba, Bamba) so HF DynamicCache allocates recurrent Mamba state slots while StoikovKVCache
+        # compresses the Attention KV layers. Pure Transformer models keep config=None (zero overhead).
+        model_cfg = getattr(model, "config", None) if model is not None else None
+        _hybrid_pat = getattr(model_cfg, "hybrid_override_pattern", None) or getattr(
+            model_cfg, "layers_block_type", None
+        )
+        self._is_hybrid_ssm: bool = bool(
+            _hybrid_pat
+            and (
+                (isinstance(_hybrid_pat, str) and "M" in _hybrid_pat)
+                or (isinstance(_hybrid_pat, (list, tuple)) and any("mamba" in str(x).lower() for x in _hybrid_pat))
+            )
+        )
+        if self._is_hybrid_ssm and model_cfg is not None:
+            super().__init__(config=model_cfg)
+        else:
+            super().__init__(config=None)
+            self.layers = []
         self.key_cache: List[torch.Tensor] = []
         self.value_cache: List[torch.Tensor] = []
         self._seen_tokens: int = 0
@@ -596,6 +669,10 @@ class StoikovKVCache(DynamicCache):
         self._unified_v: List[Optional[torch.Tensor]] = [None for _ in range(self.num_layers)]
         self._unified_hist_len: List[int] = [0 for _ in range(self.num_layers)]
         self._layer_lex_pack: List[Optional[Tuple[torch.Tensor, ...]]] = [None for _ in range(self.num_layers)]
+        # Static reusable scratch arena for mixed-role materialization (eliminates per-token cudaMalloc)
+        self._mat_scratch_k: Optional[torch.Tensor] = None
+        self._mat_scratch_v: Optional[torch.Tensor] = None
+        self.enable_fused_decode_sdpa: bool = True
 
         # Rollback ring buffer storing recently flushed tokens from the local window so
         # speculative `crop(max_length)` is 100% lossless even across local window boundaries
@@ -875,7 +952,10 @@ class StoikovKVCache(DynamicCache):
         idx = 0 if layer_idx is None else int(layer_idx)
         if idx < 0 or idx >= self.num_layers:
             return 0
-        return int(self._layer_seq_len[idx])
+        val = int(self._layer_seq_len[idx])
+        if val == 0 and getattr(self, "_is_hybrid_ssm", False) and self._layer_seq_len:
+            return int(max(self._layer_seq_len))
+        return val
 
     def get_mask_sizes(self, query_length: int, layer_idx: int = 0) -> Tuple[int, int]:
         """
@@ -887,6 +967,8 @@ class StoikovKVCache(DynamicCache):
         idx = 0 if layer_idx is None else int(layer_idx)
         idx = max(0, min(idx, self.num_layers - 1)) if self.num_layers > 0 else 0
         seq_len = int(self._layer_seq_len[idx]) if self.num_layers > 0 else 0
+        if seq_len == 0 and getattr(self, "_is_hybrid_ssm", False) and self._layer_seq_len:
+            seq_len = int(max(self._layer_seq_len))
         return (seq_len + int(query_length), 0)
 
     def get_query_offset(self, layer_idx: int = 0) -> int:
@@ -1055,8 +1137,12 @@ class StoikovKVCache(DynamicCache):
             cos = cos_tab[:t_len]
             sin = sin_tab[:t_len]
         else:
-            max_p = int(positions[-1].item()) + 1 if positions.numel() > 0 else t_len
-            if max_p <= 65536 and int(positions[0].item()) >= 0:
+            if positions.numel() > 0:
+                min_p = int(positions.min().item())
+                max_p = int(positions.max().item()) + 1
+            else:
+                min_p, max_p = 0, t_len
+            if max_p <= 65536 and min_p >= 0:
                 cos_tab, sin_tab = self._ensure_rope_table(max_p, x.device)
                 cos = cos_tab.index_select(0, positions)
                 sin = sin_tab.index_select(0, positions)
@@ -1188,18 +1274,25 @@ class StoikovKVCache(DynamicCache):
             v_factor = torch.where(v_norm > 0, v_norm.clamp(min=1e-6).sqrt(), torch.zeros_like(v_norm))
             scores = dir_gate * (1.0 + 0.25 * proj_norm) * v_factor  # [B, H, T]
             if self.policy_mode in ("hybrid", "stoikov", "stoikov_hybrid") and q_len >= 64:
-                # Pre-RoPE Key Rarity Span Probing: repeated background sentences collapse to
-                # identical key directions in the pre-RoPE frame, whereas unique facts/passkeys
-                # have low distant key similarity (|t - t'| > 40). Smoothing over a 15-token span
-                # keeps multi-token BPE entities/numbers contiguous across eviction boundaries.
+                # Pre-RoPE Key Rarity Span Probing (tiled over query blocks of 512 to guarantee
+                # O(B*H*512*T) memory — eliminates the 17.2 GB O(T^2) VRAM spike at 16K context):
+                # repeated background sentences collapse to identical key directions in the pre-RoPE
+                # frame, whereas unique facts/passkeys have low distant key similarity (|t - t'| > 40).
                 pos_vec = torch.arange(start_pos, start_pos + q_len, device=key_states.device, dtype=torch.long)
                 k_pre = self._rope_rotate(key_states, pos_vec, inverse=True).float()
                 k_pre_norm = F.normalize(k_pre, p=2, dim=-1)
-                sim = torch.matmul(k_pre_norm, k_pre_norm.transpose(-1, -2))
-                dist_mask = (pos_vec.unsqueeze(1) - pos_vec.unsqueeze(0)).abs() > 40
-                sim_distant = sim.masked_fill(~dist_mask.unsqueeze(0).unsqueeze(0), -1.0)
+                k_pre_t = k_pre_norm.transpose(-1, -2)
                 k_rep = min(6, max(1, q_len // 24))
-                top_rep = torch.topk(sim_distant, k=k_rep, dim=-1).values.clamp(min=0.0).mean(dim=-1)
+                top_rep = torch.empty((bsz, n_kv, q_len), device=key_states.device, dtype=torch.float32)
+                block_q = 512
+                for q_s in range(0, q_len, block_q):
+                    q_e = min(q_s + block_q, q_len)
+                    sim_blk = torch.matmul(k_pre_norm[:, :, q_s:q_e, :], k_pre_t)
+                    dist_blk = (pos_vec[q_s:q_e].unsqueeze(1) - pos_vec.unsqueeze(0)).abs() > 40
+                    sim_blk.masked_fill_(~dist_blk.unsqueeze(0).unsqueeze(0), -1.0)
+                    top_rep[:, :, q_s:q_e] = (
+                        torch.topk(sim_blk, k=k_rep, dim=-1).values.clamp(min=0.0).mean(dim=-1)
+                    )
                 rarity = (1.0 - top_rep).clamp(min=0.0)
                 rarity_span = F.avg_pool1d(
                     rarity.reshape(bsz * n_kv, 1, q_len), kernel_size=15, stride=1, padding=7
@@ -1432,11 +1525,18 @@ class StoikovKVCache(DynamicCache):
                         seed_idx = torch.topk(
                             cand_sc, k=min(seed_count, cand_sc.shape[-1]), dim=-1, largest=True, sorted=False
                         ).indices
-                        positions = torch.arange(cand_sc.shape[-1], device=cand_sc.device).view(1, 1, -1)
-                        seed_positions = seed_idx.unsqueeze(-1)
+                        # O(N) 1D morphological dilation via max_pool1d (replaces O(seed_count * N) broadcast)
+                        seed_mask = torch.zeros_like(cand_sc, dtype=torch.float32)
+                        seed_mask.scatter_(-1, seed_idx, 1.0)
                         in_context = (
-                            (positions - seed_positions).abs() <= self.h2o_context_window
-                        ).any(dim=1)
+                            F.max_pool1d(
+                                seed_mask.unsqueeze(1),
+                                kernel_size=span,
+                                stride=1,
+                                padding=self.h2o_context_window,
+                            ).squeeze(1)
+                            > 0.0
+                        )
                         # Scores are finite at this boundary; a large priority
                         # term makes contextual tokens win before other tokens.
                         priority = in_context.to(cand_sc.dtype) * 1e12 + cand_sc
@@ -1652,6 +1752,38 @@ class StoikovKVCache(DynamicCache):
         pack = (k_idx_4d, k_raw_4d, k_sc_4d, v_idx_4d, v_raw_4d, v_sc_4d)
         self._layer_lex_pack[layer_idx] = pack
         return pack
+
+    def _get_materialize_scratch(
+        self,
+        bsz: int,
+        n_kv: int,
+        seq_len: int,
+        d_head: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Returns a reusable static `[B, H_kv, seq_len, D]` slice (zero per-token cudaMalloc)."""
+        sk = self._mat_scratch_k
+        sv = self._mat_scratch_v
+        if (
+            sk is None
+            or sv is None
+            or sk.device != device
+            or sk.dtype != dtype
+            or sk.shape[0] < bsz
+            or sk.shape[1] < n_kv
+            or sk.shape[2] < seq_len
+            or sk.shape[3] != d_head
+        ):
+            cap_seq = max(seq_len, 256)
+            if sk is not None and sk.shape[2] > 0:
+                cap_seq = max(cap_seq, int(sk.shape[2]) * 2)
+            with torch.inference_mode(False):
+                self._mat_scratch_k = torch.empty((bsz, n_kv, cap_seq, d_head), dtype=dtype, device=device)
+                self._mat_scratch_v = torch.empty((bsz, n_kv, cap_seq, d_head), dtype=dtype, device=device)
+            sk = self._mat_scratch_k
+            sv = self._mat_scratch_v
+        return sk[:bsz, :n_kv, :seq_len, :], sv[:bsz, :n_kv, :seq_len, :]
 
     @torch.no_grad()
     def _materialize_layer_kv(
@@ -1930,7 +2062,33 @@ class StoikovKVCache(DynamicCache):
                         + int(bsz * len(ret_heads) * t_lex * 2 * d_head * 2)
                     )
                     if len(ret_heads) == 0:
-                        k_out, v_out = triton_fused_kv_lexico_materialize(
+                        if (
+                            q_len == 1
+                            and self.enable_fused_decode_sdpa
+                            and self._is_hf_model
+                            and not self._hf_eager_mode
+                            and not has_atlas
+                            and can_use_triton(local_k)
+                            and d_head % 2 == 0
+                            and m_atoms > 0
+                        ):
+                            _get_fused_decode_map()[layer_idx] = {
+                                "k_idx": k_idx_4d,
+                                "k_raw": k_raw_4d,
+                                "k_sc": k_sc_4d,
+                                "v_idx": v_idx_4d,
+                                "v_raw": v_raw_4d,
+                                "v_sc": v_sc_4d,
+                                "d_layer_t": d_layer_t,
+                                "local_k": local_k,
+                                "local_v": local_v,
+                                "active_atoms": m_atoms,
+                                "rope_cos": c_half,
+                                "rope_sin": s_half,
+                            }
+                            return local_k, local_v, bytes_read
+                        k_out, v_out = self._get_materialize_scratch(bsz, n_kv, t_lex + win_len, d_head, dtype, device)
+                        triton_fused_kv_lexico_materialize(
                             k_idx_4d,
                             k_raw_4d,
                             k_sc_4d,
@@ -1943,11 +2101,12 @@ class StoikovKVCache(DynamicCache):
                             active_atoms=m_atoms,
                             rope_cos=c_half,
                             rope_sin=s_half,
+                            out_k=k_out,
+                            out_v=v_out,
                             out_dtype=dtype,
                         )
                     else:
-                        k_out = torch.empty((bsz, n_kv, t_lex + win_len, d_head), dtype=dtype, device=device)
-                        v_out = torch.empty((bsz, n_kv, t_lex + win_len, d_head), dtype=dtype, device=device)
+                        k_out, v_out = self._get_materialize_scratch(bsz, n_kv, t_lex + win_len, d_head, dtype, device)
                         for h_r in ret_heads:
                             st_r = self._tiers[layer_idx][h_r]
                             k_out[:, h_r, :t_lex, :].copy_(st_r.fp16_k)
@@ -2222,10 +2381,10 @@ class StoikovKVCache(DynamicCache):
 
     @torch.no_grad()
     def _refresh_telemetry(self) -> None:
-        """Recomputes exact physical byte telemetry and per-tier token counts across all layers."""
+        """Recomputes exact physical byte telemetry and per-tier token counts across all active KV layers."""
         self._telemetry_dirty = False
-        total_seq = self.get_seq_length(0)
-        if total_seq == 0 or self._local_k[0] is None:
+        active_layers = [l for l in range(self.num_layers) if self._local_k[l] is not None and self._layer_seq_len[l] > 0]
+        if not active_layers:
             self._fp16_bytes = 0
             self._compressed_bytes = 0
             self._physical_resident_bytes = 0
@@ -2237,12 +2396,14 @@ class StoikovKVCache(DynamicCache):
                 self._per_tier_token_counts[k] = 0
             return
 
-        bsz = int(self._local_k[0].shape[0])
-        elem_sz = int(self._local_k[0].element_size())
+        first_lk = self._local_k[active_layers[0]]
+        bsz = int(first_lk.shape[0])
+        elem_sz = int(first_lk.element_size())
         vec_fp16_bytes = 2 * self.head_dim * 2  # K and V in FP16: 2 * d_head * 2 bytes
-        self._fp16_bytes = int(bsz * self.num_layers * self.num_kv_heads * total_seq * vec_fp16_bytes)
+        total_active_tokens = sum(int(self._layer_seq_len[l]) for l in active_layers)
+        self._fp16_bytes = int(bsz * self.num_kv_heads * total_active_tokens * vec_fp16_bytes)
         self._raw_fp16_tensor_bytes = int(
-            bsz * self.num_layers * self.num_kv_heads * total_seq * 2 * self.head_dim * elem_sz
+            bsz * self.num_kv_heads * total_active_tokens * 2 * self.head_dim * elem_sz
         )
 
         comp_bytes = 0
@@ -2515,6 +2676,11 @@ class StoikovKVCache(DynamicCache):
                 self._local_positions[l_idx] = lpos[n_over:]
                 self._slab_scored_len[l_idx] = self.n_b
 
+            eff_keep_ratio = (
+                float(self.controller.last_keep_ratio)
+                if self.controller.enable_stoikov_control
+                else float(self.keep_ratio)
+            )
             self._route_overflow_to_tiers(
                 layer_idx=l_idx,
                 overflow_k=over_k,
@@ -2522,7 +2688,7 @@ class StoikovKVCache(DynamicCache):
                 overflow_scores=over_sc,
                 overflow_pos=over_pos,
                 beta_t=float(self.controller.last_beta_t),
-                keep_ratio=self.keep_ratio,
+                keep_ratio=eff_keep_ratio,
                 s_budget=self.s_budget,
                 total_seq_len=self._layer_seq_len[l_idx],
             )

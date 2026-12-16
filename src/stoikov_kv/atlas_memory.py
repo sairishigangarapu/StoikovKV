@@ -145,6 +145,10 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
+_ROPE_INV_FREQ_CACHE: Dict[Tuple[str, int, int, float], torch.Tensor] = {}
+
+
+@torch.no_grad()
 def apply_rope_to_atlas_keys(
     k_pre: torch.Tensor,
     positions: torch.Tensor,
@@ -176,20 +180,26 @@ def apply_rope_to_atlas_keys(
             f"positions length ({pos.shape[0]}) must match key sequence length ({t_len})."
         )
 
-    inv_freq = 1.0 / (
-        float(rope_theta)
-        ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / float(head_dim))
-    )
+    cache_key = (device.type, int(device.index or 0), head_dim, float(rope_theta))
+    inv_freq = _ROPE_INV_FREQ_CACHE.get(cache_key)
+    if inv_freq is None:
+        inv_freq = 1.0 / (
+            float(rope_theta)
+            ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / float(head_dim))
+        )
+        _ROPE_INV_FREQ_CACHE[cache_key] = inv_freq
+
     freqs = torch.outer(pos, inv_freq)  # [T, D // 2]
-    emb = torch.cat((freqs, freqs), dim=-1)  # [T, D]
-    cos = emb.cos().to(dtype=dtype)
-    sin = emb.sin().to(dtype=dtype)
+    cos_h = freqs.cos().to(dtype=dtype)
+    sin_h = freqs.sin().to(dtype=dtype)
+    while cos_h.dim() < k_pre.dim():
+        cos_h = cos_h.unsqueeze(0)
+        sin_h = sin_h.unsqueeze(0)
 
-    while cos.dim() < k_pre.dim():
-        cos = cos.unsqueeze(0)
-        sin = sin.unsqueeze(0)
-
-    return (k_pre * cos) + (_rotate_half(k_pre) * sin)
+    half = head_dim // 2
+    x1 = k_pre[..., :half]
+    x2 = k_pre[..., half:]
+    return torch.cat((x1 * cos_h - x2 * sin_h, x2 * cos_h + x1 * sin_h), dim=-1)
 
 
 def _repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:

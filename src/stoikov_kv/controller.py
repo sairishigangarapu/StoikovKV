@@ -22,6 +22,9 @@ import torch
 import torch.nn.functional as F
 
 
+_INV_SINH_2: float = 1.0 / math.sinh(2.0)
+
+
 def stoikov_control_step(
     inventory_q: float,
     sigma_sq: float,
@@ -33,10 +36,22 @@ def stoikov_control_step(
         skew = q_t * gamma * sigma_t^2
         delta* = 0.5 * gamma * sigma_t^2 + (1 / gamma) * ln(1 + gamma / kappa)
     """
-    g = max(float(gamma_risk), 1e-4)
-    k = max(float(kappa_arrival), 1e-4)
-    s2 = max(float(sigma_sq), 0.0)
-    skew = float(inventory_q) * g * s2
+    q_f = float(inventory_q)
+    s2_f = float(sigma_sq)
+    g_f = float(gamma_risk)
+    k_f = float(kappa_arrival)
+    if not math.isfinite(q_f):
+        q_f = 0.0
+    if not math.isfinite(s2_f):
+        s2_f = 0.0
+    if not math.isfinite(g_f):
+        g_f = 0.5
+    if not math.isfinite(k_f):
+        k_f = 1.5
+    g = max(g_f, 1e-4)
+    k = max(k_f, 1e-4)
+    s2 = max(s2_f, 0.0)
+    skew = q_f * g * s2
     half_spread = 0.5 * g * s2 + (1.0 / g) * math.log(1.0 + g / k)
     return skew, half_spread
 
@@ -88,6 +103,14 @@ class OnlineRegimeChangeController:
     step_history: Deque[Dict[str, float]] = field(init=False)
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.ema_alpha) and 0.0 < self.ema_alpha <= 1.0):
+            raise ValueError(f"ema_alpha must be finite in (0, 1], got {self.ema_alpha!r}")
+        if not (math.isfinite(self.hawkes_beta) and self.hawkes_beta >= 0.0):
+            raise ValueError(f"hawkes_beta must be finite and >= 0, got {self.hawkes_beta!r}")
+        if not (math.isfinite(self.keep_ratio) and 0.0 < self.keep_ratio <= 1.0):
+            raise ValueError(f"keep_ratio must be finite in (0, 1], got {self.keep_ratio!r}")
+        if not (math.isfinite(self.beta_shift) and 0.0 < self.beta_shift <= 1.0):
+            raise ValueError(f"beta_shift must be finite in (0, 1], got {self.beta_shift!r}")
         maxlen = max(0, int(self.max_history))
         self.step_history = deque(maxlen=maxlen)
 
@@ -118,8 +141,11 @@ class OnlineRegimeChangeController:
           terminal barrier `max_h2o_tokens` enforce VRAM tightening when `q_t > 0` even as `sigma_t^2 -> 0`.
         """
         if not self.enable_stoikov_control:
-            self.last_keep_ratio = self.keep_ratio
-            return self.keep_ratio
+            k_static = float(self.keep_ratio)
+            if self.max_h2o_tokens > 0 and seq_len > 0:
+                k_static = min(k_static, float(self.max_h2o_tokens) / float(seq_len))
+            self.last_keep_ratio = k_static
+            return k_static
         target = float(max(128, self.inventory_target_tokens))
         q_t = max(-1.0, min(1.0, (float(seq_len) - target) / target))
         sigma_sq = float(self.ema_dev * self.ema_dev)
@@ -141,17 +167,20 @@ class OnlineRegimeChangeController:
             bonus = -0.35 * q_t * math.tanh(half_spread_0) - skew + 0.12 * liq_rebate
             k_dyn = max(k0, min(min(0.55, 3.0 * k0), k0 + bonus))
         else:
-            q_ac = (math.sinh(2.0 * q_t) / math.sinh(2.0)) if q_t > 0.0 else 0.0
+            q_ac = (math.sinh(2.0 * q_t) * _INV_SINH_2) if q_t > 0.0 else 0.0
             carry_skew = skew + 0.35 * k0 * q_ac
             k_dyn = max(max(0.08, 0.65 * k0), min(k0, k0 - carry_skew + 0.12 * liq_rebate))
-            if self.max_h2o_tokens > 0 and seq_len > 0:
-                k_dyn = min(k_dyn, float(self.max_h2o_tokens) / float(seq_len))
+        if self.max_h2o_tokens > 0 and seq_len > 0:
+            k_dyn = min(k_dyn, float(self.max_h2o_tokens) / float(seq_len))
         self.last_keep_ratio = float(k_dyn)
         return self.last_keep_ratio
 
     def _update_drift_and_microstructure(self, feat: torch.Tensor, min_dev_floor: float = 0.04) -> float:
         """Updates spherical EMA centroid, directional VPIN toxicity, and Hawkes arrival `kappa_t`."""
-        feat_cpu = F.normalize(feat.detach().to(device="cpu", dtype=torch.float32).flatten(), p=2.0, dim=0, eps=1e-8)
+        raw_cpu = feat.detach().to(device="cpu", dtype=torch.float32).flatten()
+        if raw_cpu.numel() == 0 or not bool(torch.isfinite(raw_cpu).all().item()):
+            return self.beta_stationary
+        feat_cpu = F.normalize(raw_cpu, p=2.0, dim=0, eps=1e-8)
         if self.ema_centroid is None or self.ema_centroid.shape != feat_cpu.shape or self.ema_centroid.device.type != "cpu":
             self.ema_centroid = feat_cpu.clone()
             self.ema_signed_drift = None
@@ -170,10 +199,9 @@ class OnlineRegimeChangeController:
             self.ema_signed_drift = delta_vec.clone()
             self.ema_abs_step = max(diff, 1e-6)
         else:
-            self.ema_signed_drift = (
-                (1.0 - self.ema_alpha) * self.ema_signed_drift + self.ema_alpha * delta_vec
-            )
-            self.ema_abs_step = (1.0 - self.ema_alpha) * self.ema_abs_step + self.ema_alpha * diff
+            one_minus_a = 1.0 - self.ema_alpha
+            self.ema_signed_drift = one_minus_a * self.ema_signed_drift + self.ema_alpha * delta_vec
+            self.ema_abs_step = one_minus_a * self.ema_abs_step + self.ema_alpha * diff
 
         vpin_t = float(torch.linalg.vector_norm(self.ema_signed_drift, ord=2).item()) / max(
             self.ema_abs_step, 1e-6
@@ -218,9 +246,8 @@ class OnlineRegimeChangeController:
             k_dyn = self.compute_dynamic_keep_ratio(seq_len)
             return 1.0, k_dyn, self.s_budget
 
-        feat = F.normalize(proj_energy.detach().float().flatten(), p=2.0, dim=0, eps=1e-8)
-        was_init = self.ema_centroid is not None and self.ema_centroid.shape == feat.shape
-        beta_t = self._update_drift_and_microstructure(feat, min_dev_floor=0.04)
+        was_init = self.ema_centroid is not None and self.ema_centroid.numel() == proj_energy.numel()
+        beta_t = self._update_drift_and_microstructure(proj_energy, min_dev_floor=0.04)
         self.last_beta_t = beta_t
         k_dyn = self.compute_dynamic_keep_ratio(seq_len)
         if was_init and self.max_history > 0:

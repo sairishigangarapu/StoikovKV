@@ -81,15 +81,21 @@ class QuantizedInt8Values(torch.Tensor):
         )
         sc = getattr(self, "scale", torch.zeros(1, device=raw.device, dtype=torch.float16))
         # Slice scale on matching leading dimensions while preserving the trailing scale axis [..., 1]
-        if isinstance(item, tuple) and len(item) > 0 and sc.dim() == self.dim():
-            if Ellipsis in item or len(item) >= self.dim():
-                lead_item = item[:-1] + (slice(None),)
+        if sc.dim() == self.dim() and self.dim() >= 1:
+            items = item if isinstance(item, tuple) else (item,)
+            # Expand Ellipsis so leading dimensions align cleanly
+            expanded = []
+            for it in items:
+                if it is Ellipsis:
+                    n_missing = self.dim() - (len(items) - 1)
+                    expanded.extend([slice(None)] * max(0, n_missing))
+                else:
+                    expanded.append(it)
+            if len(expanded) >= self.dim():
+                lead_item = tuple(expanded[:-1]) + (slice(None),)
             else:
-                lead_item = item
-            try:
-                sc = sc[lead_item]
-            except Exception:
-                pass
+                lead_item = tuple(expanded)
+            sc = sc[lead_item]
         out.scale = sc
         out.debiased_norm_scale = getattr(self, "debiased_norm_scale", None)
         return out
@@ -139,7 +145,8 @@ def quantize_sorted_atoms(
     is_zero = max_abs <= 1e-12
 
     raw_scale = torch.where(is_zero, torch.zeros_like(max_abs), max_abs / 127.0)
-    scale_fp16 = raw_scale.to(torch.float16)
+    # Guard against FP16 overflow (> 65504 -> inf, which would cause 0 * inf = NaN on dequantize)
+    scale_fp16 = raw_scale.clamp(max=65504.0).to(torch.float16)
     # Guard against FP16 underflow for tiny non-zero vectors
     safe_denom = scale_fp16.to(torch.float32)
     safe_denom = torch.where(safe_denom <= 1e-8, torch.ones_like(safe_denom), safe_denom)
@@ -454,6 +461,7 @@ class ElasticLexicoCodec:
         atoms = F.embedding(safe_idx, d_layer_t)  # [..., m, head_dim]
         return (atoms * safe_vals.unsqueeze(-1)).sum(dim=-2)  # [..., head_dim]
 
+    @torch.no_grad()
     def encode(
         self,
         X: torch.Tensor,
@@ -632,7 +640,14 @@ class ElasticLexicoCodec:
             y_out[hard_idx] = torch.gather(c_ref, dim=-1, index=order)
 
         if norm_rescale:
-            x_final = self._raw_reconstruct(top_indices, y_out, layer_idx=layer_idx)
+            # Stage 1 already computed exact x_hat_spec for accepted vectors; only reconstruct hard_idx!
+            if n_refined > 0:
+                x_final = x_hat_spec.clone()
+                x_final[hard_idx] = self._raw_reconstruct(
+                    top_indices[hard_idx], y_out[hard_idx], layer_idx=layer_idx
+                )
+            else:
+                x_final = x_hat_spec
             fin_norm = torch.norm(x_final, p=2, dim=-1, keepdim=True)
             scale = torch.where(
                 is_zero_vec | (fin_norm <= 1e-8),
@@ -653,6 +668,7 @@ class ElasticLexicoCodec:
             "total_count": float(n_vecs),
         }
 
+    @torch.no_grad()
     def omp_encode(
         self,
         X: torch.Tensor,
@@ -761,10 +777,18 @@ class ElasticLexicoCodec:
         D_l = self.D[layer_idx].to(torch.float32)  # [head_dim, n_atoms]
         D_l_t = D_l.T.contiguous()  # [n_atoms, head_dim]
 
-        # Spectral norm ||D||_2^2 for step size eta = 1 / (L_lip)
+        # Spectral norm ||D||_2^2 for step size eta = 1 / (L_lip) — lazily cached per layer
         with torch.no_grad():
-            s_max = float(torch.linalg.svdvals(D_l)[0].item())
-            lip = (s_max * s_max) + float(lambda2)
+            lip_cache = getattr(self, "_lip_d_sq_cache", None)
+            if lip_cache is None:
+                lip_cache = {}
+                self._lip_d_sq_cache = lip_cache
+            d_sq = lip_cache.get(int(layer_idx))
+            if d_sq is None:
+                s_max = float(torch.linalg.svdvals(D_l)[0].item())
+                d_sq = s_max * s_max
+                lip_cache[int(layer_idx)] = d_sq
+            lip = d_sq + float(lambda2)
             step_size = 1.0 / max(lip, 1e-4)
             thresh = step_size * float(lambda1)
 
@@ -817,6 +841,7 @@ class ElasticLexicoCodec:
         q_values = quantize_sorted_atoms(sorted_coeffs.view(out_shape).to(device=X.device))
         return indices_int16, q_values
 
+    @torch.no_grad()
     def decode(
         self,
         indices: torch.Tensor,
@@ -876,7 +901,7 @@ class ElasticLexicoCodec:
                 )
 
         idx_m = indices[..., :m].to(device=self.device, dtype=torch.long)
-        if check_bounds and (int(idx_m.min().item()) < 0 or int(idx_m.max().item()) >= self.n_atoms):
+        if check_bounds and bool(((idx_m < 0) | (idx_m >= self.n_atoms)).any().item()):
             raise ValueError(
                 f"Atom index out of bounds [0, {self.n_atoms - 1}]: "
                 f"min={int(idx_m.min().item())}, max={int(idx_m.max().item())}."
@@ -884,21 +909,33 @@ class ElasticLexicoCodec:
 
         if isinstance(values, tuple):
             raw_vals, sc = values
+            if raw_vals.shape[:-1] != indices.shape[:-1]:
+                raise ValueError(
+                    f"values leading shape {tuple(raw_vals.shape[:-1])} != indices {tuple(indices.shape[:-1])}."
+                )
             val_m = raw_vals[..., :m].to(device=self.device, dtype=torch.float32) * sc.to(
                 device=self.device, dtype=torch.float32
             )
         elif isinstance(values, QuantizedInt8Values):
+            if values.shape[:-1] != indices.shape[:-1]:
+                raise ValueError(
+                    f"values leading shape {tuple(values.shape[:-1])} != indices {tuple(indices.shape[:-1])}."
+                )
             sc = scale if scale is not None else values.scale
             raw_m = torch.Tensor._make_subclass(torch.Tensor, values)[..., :m]
             val_m = raw_m.to(device=self.device, dtype=torch.float32) * sc.to(
                 device=self.device, dtype=torch.float32
             )
         else:
+            if values.shape[:-1] != indices.shape[:-1]:
+                raise ValueError(
+                    f"values leading shape {tuple(values.shape[:-1])} != indices {tuple(indices.shape[:-1])}."
+                )
             raw_m = values[..., :m].to(device=self.device, dtype=torch.float32)
             if scale is not None:
                 val_m = raw_m * scale.to(device=self.device, dtype=torch.float32)
             elif getattr(values, "scale", None) is not None:
-                val_m = raw_m * getattr(values, "scale").to(device=self.device, dtype=torch.float32)
+                val_m = raw_m * values.scale.to(device=self.device, dtype=torch.float32)
             else:
                 val_m = raw_m
 
@@ -913,6 +950,7 @@ class ElasticLexicoCodec:
             x_hat = torch.cat((x_lo * c_h - x_hi * s_h, x_hi * c_h + x_lo * s_h), dim=-1)
         return x_hat.to(device=indices.device, dtype=self.dtype)
 
+    @torch.no_grad()
     def adapt_online_atoms(
         self,
         X: torch.Tensor,
@@ -1047,13 +1085,16 @@ class ElasticLexicoCodec:
         nmse_by_s: Dict[int, float] = {}
         cos_by_s: Dict[int, float] = {}
 
+        # Compute top-s_univ atoms & weighted atom contributions ONCE, then cumsum for all prefixes 1..s_univ (~10x faster)
+        _, idx_all = torch.topk(Y_aug.abs(), k=s_univ, dim=-1, largest=True, sorted=True)
+        y_all = torch.gather(Y_aug, dim=-1, index=idx_all)
+        atoms_all = F.embedding(idx_all, D_aug_t)  # [N_test, s_univ, head_dim]
+        y_dir_all = (atoms_all * x_test.unsqueeze(-2)).sum(dim=-1)
+        y_ref_all = (0.25 * (y_all / frame_scale) * x_test_norm) + (0.75 * y_dir_all)
+        prefix_recs = torch.cumsum(atoms_all * y_ref_all.unsqueeze(-1), dim=-2)  # [N_test, s_univ, head_dim]
+
         for s_cand in range(1, s_univ + 1):
-            _, idx_c = torch.topk(Y_aug.abs(), k=s_cand, dim=-1, largest=True, sorted=True)
-            y_c = torch.gather(Y_aug, dim=-1, index=idx_c)
-            atoms_c = F.embedding(idx_c, D_aug_t)
-            y_dir = (atoms_c * x_test.unsqueeze(-2)).sum(dim=-1)
-            y_ref = (0.25 * (y_c / frame_scale) * x_test_norm) + (0.75 * y_dir)
-            x_rec_c = (atoms_c * y_ref.unsqueeze(-1)).sum(dim=-2)
+            x_rec_c = prefix_recs[:, s_cand - 1, :]
             rec_norm = torch.norm(x_rec_c, p=2, dim=-1, keepdim=True)
             safe_sc = torch.where(
                 is_zero_test | (rec_norm <= 1e-8),

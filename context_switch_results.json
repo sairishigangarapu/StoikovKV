@@ -1,0 +1,121 @@
+{
+  "results": [
+    {
+      "test_case": "medical_to_cooking",
+      "configs": [
+        {
+          "label": "Full FP16",
+          "passed": "0/3",
+          "physical_mb": 4.931584,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "H2O r=0.3",
+          "passed": "0/3",
+          "physical_mb": 3.956736,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Lexico s=16",
+          "passed": "0/3",
+          "physical_mb": 3.178112,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Hybrid",
+          "passed": "0/3",
+          "physical_mb": 4.623392,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        }
+      ]
+    },
+    {
+      "test_case": "coding_to_travel",
+      "configs": [
+        {
+          "label": "Full FP16",
+          "passed": "0/3",
+          "physical_mb": 5.103616,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "H2O r=0.3",
+          "passed": "0/3",
+          "physical_mb": 3.985408,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Lexico s=16",
+          "passed": "0/3",
+          "physical_mb": 3.211712,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Hybrid",
+          "passed": "0/3",
+          "physical_mb": 4.732464,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        }
+      ]
+    },
+    {
+      "test_case": "finance_to_fitness",
+      "configs": [
+        {
+          "label": "Full FP16",
+          "passed": "0/3",
+          "physical_mb": 6.221824,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "H2O r=0.3",
+          "passed": "0/3",
+          "physical_mb": 4.329472,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Lexico s=16",
+          "passed": "0/3",
+          "physical_mb": 3.430112,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Hybrid",
+          "passed": "0/3",
+          "physical_mb": 5.224856,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        }
+      ]
+    },
+    {
+      "test_case": "multi_topic_long",
+      "configs": [
+        {
+          "label": "Full FP16",
+          "passed": "0/3",
+          "physical_mb": 5.218304,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "H2O r=0.3",
+          "passed": "0/3",
+          "physical_mb": 4.042752,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Lexico s=16",
+          "passed": "0/3",
+          "physical_mb": 3.234112,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        },
+        {
+          "label": "Hybrid",
+          "passed": "0/3",
+          "physical_mb": 4.765072,
+          "example_text": " tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_5478 tok_547"
+        }
+      ]
+    }
+  ],
+  "timestamp": "2026-12-08 14:43:30"
+}

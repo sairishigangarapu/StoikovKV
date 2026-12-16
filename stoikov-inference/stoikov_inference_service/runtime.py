@@ -93,26 +93,31 @@ class ModelRuntime:
             logger.debug("peer_unload_skipped", url=self.config.peer_unload_url, reason=str(exc))
 
     def load(self) -> Any:
-        with self._lock:
-            if self._engine is not None:
-                return self._engine
+        # Fast lock-free check before touching cross-process flock
+        if self._engine is not None:
+            return self._engine
 
-            # Reduce CUDA allocator fragmentation on 8 GB GPUs.
-            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        # Reduce CUDA allocator fragmentation on 8 GB GPUs.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-            lock_fh = None
-            if not self.config.simultaneous_residency and self.config.gpu_lock_path:
-                try:
-                    import fcntl
-
-                    lp = Path(self.config.gpu_lock_path)
-                    lp.parent.mkdir(parents=True, exist_ok=True)
-                    lock_fh = open(lp, "a+", encoding="utf-8")
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-                except Exception:
-                    lock_fh = None
-
+        # Acquire cross-process GPU residency flock BEFORE self._lock to eliminate
+        # distributed Inkling <-> Qwen hot-swap deadlocks when peer calls /unload.
+        lock_fh = None
+        if not self.config.simultaneous_residency and self.config.gpu_lock_path:
             try:
+                import fcntl
+
+                lp = Path(self.config.gpu_lock_path)
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lock_fh = open(lp, "a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                lock_fh = None
+
+        try:
+            with self._lock:
+                if self._engine is not None:
+                    return self._engine
                 self._evict_peer_if_needed()
 
                 # Imported lazily so the trading side never pulls torch at import time.
@@ -130,60 +135,69 @@ class ModelRuntime:
                     is_inkling=is_inkling_model_path(path),
                 )
                 t0 = time.monotonic()
-                model, tokenizer = load_model_and_tokenizer(
-                    model_name=path,
-                    device=self.config.device,
-                    use_real_model=self.config.real_model,
-                    load_in_4bit=self.config.load_in_4bit,
-                    trust_remote_code=self.config.trust_remote_code,
-                )
-                artifacts = load_or_create_artifacts(
-                    model=model,
-                    artifacts_path=self.config.artifacts_path,
-                    tokenizer=tokenizer,
-                )
-                engine = StoikovInferenceEngine(
-                    model=model,
-                    tokenizer=tokenizer,
-                    artifacts=artifacts,
-                    model_id=path,
-                    default_policy_mode=self.config.policy_mode,
-                    keep_ratio=self.config.keep_ratio,
-                    s_budget=self.config.s_budget,
-                    gamma_spec=self.config.gamma_spec,
-                    default_speculative=self.config.speculative,
-                    use_speculative_encode=self.config.use_speculative_encode,
-                    speculative_residual_threshold=self.config.speculative_residual_threshold,
-                    max_new_tokens_limit=self.config.max_new_tokens_limit,
-                    max_prompt_chars=self.config.max_prompt_chars,
-                )
+                try:
+                    model, tokenizer = load_model_and_tokenizer(
+                        model_name=path,
+                        device=self.config.device,
+                        use_real_model=self.config.real_model,
+                        load_in_4bit=self.config.load_in_4bit,
+                        trust_remote_code=self.config.trust_remote_code,
+                    )
+                    artifacts = load_or_create_artifacts(
+                        model=model,
+                        artifacts_path=self.config.artifacts_path,
+                        tokenizer=tokenizer,
+                    )
+                    engine = StoikovInferenceEngine(
+                        model=model,
+                        tokenizer=tokenizer,
+                        artifacts=artifacts,
+                        model_id=path,
+                        default_policy_mode=self.config.policy_mode,
+                        keep_ratio=self.config.keep_ratio,
+                        s_budget=self.config.s_budget,
+                        gamma_spec=self.config.gamma_spec,
+                        default_speculative=self.config.speculative,
+                        use_speculative_encode=self.config.use_speculative_encode,
+                        speculative_residual_threshold=self.config.speculative_residual_threshold,
+                        max_new_tokens_limit=self.config.max_new_tokens_limit,
+                        max_prompt_chars=self.config.max_prompt_chars,
+                    )
+                except Exception as exc:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    raise
                 self._engine = engine
                 self.loaded_at = time.monotonic()
                 self.load_count += 1
+                self.last_error = None
                 logger.info("model_load_done", model=path, load_s=round(time.monotonic() - t0, 2))
                 return engine
-            finally:
-                if lock_fh is not None:
-                    try:
-                        import fcntl
+        finally:
+            if lock_fh is not None:
+                try:
+                    import fcntl
 
-                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-                        lock_fh.close()
-                    except Exception:
-                        pass
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    lock_fh.close()
+                except Exception:
+                    pass
 
     def unload(self) -> None:
         with self._lock:
+            # Wait briefly for any in-flight generate() calls to finish before unloading
+            deadline = time.monotonic() + 10.0
+            while getattr(self, "_inflight", 0) > 0 and time.monotonic() < deadline:
+                self._lock.release()
+                try:
+                    time.sleep(0.02)
+                finally:
+                    self._lock.acquire()
             if self._engine is None:
                 return
             logger.info("model_unload_start", model=self.config.model_name)
             engine = self._engine
             self._engine = None
             self.loaded_at = None
-            try:
-                object.__setattr__(engine, "model", None)
-            except Exception:
-                pass
             del engine
             gc.collect()
             try:
@@ -198,7 +212,13 @@ class ModelRuntime:
 
     def generate(self, engine_kwargs: Dict[str, Any]) -> Dict[str, Any]:
         engine = self.load()
-        return engine.generate_text(**engine_kwargs)
+        with self._lock:
+            self._inflight = getattr(self, "_inflight", 0) + 1
+        try:
+            return engine.generate_text(**engine_kwargs)
+        finally:
+            with self._lock:
+                self._inflight = max(0, getattr(self, "_inflight", 1) - 1)
 
     def health(self) -> Dict[str, Any]:
         with self._lock:

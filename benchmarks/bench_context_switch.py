@@ -182,7 +182,7 @@ def run_context_switch_test(
     generated_text = tokenizer.decode(generated, skip_special_tokens=True)
     ok = _extract_needle_answer(generated_text, needle)
     
-    return ok, generated_text, cache.physical_storage_bytes
+    return ok, generated_text, cache.physical_resident_bytes
 
 
 def format_conversation_for_model(tokenizer, conversation: List[Dict[str, str]]) -> str:
@@ -235,25 +235,25 @@ def run_context_switch_benchmark(
         
         # Test different cache configurations
         configs = [
-            ("Full FP16", {"dense_fallback": True}, ROLE_RETRIEVAL_FP16),
-            ("H2O r=0.3", {"dense_fallback": True, "keep_ratio": 0.3, "h2o_context_window": 1}, ROLE_PEAKED_H2O),
-            ("Lexico f=0.5", {"dense_fallback": True, "lexico_fp16_frac": 0.5}, ROLE_DIFFUSE_LEXICO),
-            ("Hybrid", {"dense_fallback": True, "keep_ratio": 0.3, "lexico_fp16_frac": 0.5, "h2o_context_window": 1}, None),
+            ("Full FP16", {"artifacts": artifacts, "policy_mode": "full_fp16"}, None),
+            ("H2O r=0.3", {"artifacts": artifacts, "policy_mode": "standalone_h2o", "keep_ratio": 0.3, "h2o_context_window": 1}, None),
+            ("Lexico s=16", {"artifacts": artifacts, "policy_mode": "standalone_lexico", "s_budget": 16}, None),
+            ("Hybrid", {"artifacts": artifacts, "policy_mode": "hybrid", "keep_ratio": 0.3, "h2o_context_window": 1}, None),
         ]
         
         case_results = {"test_case": test_case["name"], "configs": []}
         
         for label, kwargs, roles in configs:
-            c = StoikovKVCache(model, **kwargs)
-            if roles is not None:
-                c.head_roles.fill_(roles)
-            
-            # Run test 3 times for consistency
+            # Run test 3 times for consistency with a fresh cache per trial
             passed = 0
             texts = []
+            phys = 0
             for trial in range(3):
                 torch.manual_seed(100 + trial)
-                ok, text, phys = run_context_switch_test(model, tokenizer, test_case, kwargs, max_new_tokens=32)
+                c = StoikovKVCache(model, **kwargs)
+                if roles is not None:
+                    c.head_roles.fill_(roles)
+                ok, text, phys = run_context_switch_test(model, tokenizer, test_case, c, max_new_tokens=32)
                 texts.append(text)
                 if ok:
                     passed += 1
@@ -261,12 +261,12 @@ def run_context_switch_benchmark(
             case_results["configs"].append({
                 "label": label,
                 "passed": f"{passed}/3",
-                "physical_mb": c.physical_storage_bytes / 1e6,
+                "physical_mb": phys / 1e6,
                 "example_text": texts[0][:80] if texts else "",
             })
             
             status = "PASS" if passed > 0 else "FAIL"
-            print(f"  {label}: {passed}/3 {status} | {c.physical_storage_bytes/1e6:.1f}MB | {texts[0][:60] if texts else ''}")
+            print(f"  {label}: {passed}/3 {status} | {phys/1e6:.1f}MB | {texts[0][:60] if texts else ''}")
         
         results.append(case_results)
     

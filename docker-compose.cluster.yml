@@ -15,7 +15,7 @@ services:
       - --kafka-addr=PLAINTEXT://0.0.0.0:9092
       - --advertise-kafka-addr=PLAINTEXT://redpanda:9092
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
 
   stoikov-worker-1:
     build: .
@@ -23,11 +23,12 @@ services:
       HOST: "0.0.0.0"
       STOIKOV_NODE_ID: "gpu-worker-1"
       STOIKOV_HIKVP_COLD_DIR: "/shared/hikvp_cold"
+      STOIKOV_API_KEY: "${STOIKOV_API_KEY:-}"
       KAFKA_BOOTSTRAP_SERVERS: "redpanda:9092"
     volumes:
       - shared_hikvp_cold:/shared/hikvp_cold
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     depends_on:
       - redpanda
 
@@ -37,11 +38,12 @@ services:
       HOST: "0.0.0.0"
       STOIKOV_NODE_ID: "gpu-worker-2"
       STOIKOV_HIKVP_COLD_DIR: "/shared/hikvp_cold"
+      STOIKOV_API_KEY: "${STOIKOV_API_KEY:-}"
       KAFKA_BOOTSTRAP_SERVERS: "redpanda:9092"
     volumes:
       - shared_hikvp_cold:/shared/hikvp_cold
     ports:
-      - "8002:8000"
+      - "127.0.0.1:8002:8000"
     depends_on:
       - redpanda
 
@@ -51,7 +53,7 @@ services:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./deploy/prometheus-alerts.yml:/etc/prometheus/prometheus-alerts.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     depends_on:
       - stoikov-worker-1
       - stoikov-worker-2
@@ -60,16 +62,16 @@ services:
     image: grafana/grafana:11.2.0
     environment:
       GF_SECURITY_ADMIN_USER: "admin"
-      GF_SECURITY_ADMIN_PASSWORD: "stoikov-dev-change-me"
+      GF_SECURITY_ADMIN_PASSWORD: "${GF_ADMIN_PASSWORD:-change-me-local-dev}"
       GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
     volumes:
       - ./deploy/grafana-datasources.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
       - ./deploy/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/stoikov.yml:ro
       - ./deploy/grafana-alerting.yml:/etc/grafana/provisioning/alerting/stoikov-alerts.yml:ro
       - ./deploy/grafana-dashboard.json:/var/lib/grafana/dashboards/stoikov-kv.json:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
 

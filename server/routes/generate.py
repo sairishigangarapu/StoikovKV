@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import time
 from typing import List, Literal, Optional
 
@@ -527,10 +528,12 @@ async def health_check():
 
     model = getattr(app.state, "model", None)
     cfg = getattr(model, "config", None)
+    raw_name = str(getattr(cfg, "_name_or_path", "unloaded") or "unloaded")
+    safe_name = os.path.basename(raw_name.rstrip("/")) if raw_name.startswith("/") else raw_name
     return {
         "status": "healthy",
         "model_loaded": model is not None,
-        "model_name": getattr(cfg, "_name_or_path", "unloaded"),
+        "model_name": safe_name,
         "model_type": getattr(cfg, "model_type", "unloaded"),
         "num_layers": int(getattr(cfg, "num_hidden_layers", 0)),
         "num_kv_heads": int(getattr(cfg, "num_key_value_heads", 0)),
@@ -649,19 +652,24 @@ async def recalibrate():
     from server.services.cache_manager import cache_manager
     from stoikov_kv.cache import load_or_create_artifacts
 
-    with cache_manager.gpu_lock:
-        model = app.state.model
-        artifacts = load_or_create_artifacts(
-            model,
-            artifacts_path=str(model_loader.ARTIFACTS_PATH),
-            tokenizer=app.state.tokenizer,
-        )
-        model_loader._artifacts = artifacts
-        app.state.artifacts = artifacts
-        cache_factory, _, _, _ = model_loader.create_cache_factory()
-        cache_manager.cache_factory = cache_factory
-        cleared = cache_manager.clear_all()
-        roles = artifacts["head_roles"].flatten().tolist()
+    def _reload_sync():
+        with cache_manager.gpu_lock:
+            model = app.state.model
+            artifacts = load_or_create_artifacts(
+                model,
+                artifacts_path=str(model_loader.ARTIFACTS_PATH),
+                tokenizer=app.state.tokenizer,
+            )
+            model_loader._artifacts = artifacts
+            app.state.artifacts = artifacts
+            cache_factory, _, _, _ = model_loader.create_cache_factory()
+            cache_manager.cache_factory = cache_factory
+            cleared = cache_manager.clear_all()
+            roles = artifacts["head_roles"].flatten().tolist()
+            return cleared, roles
+
+    async with cache_manager.get_async_gpu_lock():
+        cleared, roles = await asyncio.to_thread(_reload_sync)
     return {
         "status": "reloaded",
         "sessions_cleared": cleared,

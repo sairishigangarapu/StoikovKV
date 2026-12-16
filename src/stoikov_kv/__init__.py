@@ -71,6 +71,18 @@ from .inkling_engine import (
     is_inkling_model_path,
     load_inkling_model_and_tokenizer,
 )
+from .cuda_graph_engine import (
+    StoikovStaticArenaCache,
+    FullModelCUDAGraphRunner,
+    ContinuousBatchedRunner,
+)
+from .fast_w4_engine import (
+    W4Linear,
+    pack_w4a16,
+    FastW4TransformerEngine,
+    FastW4SpeculativeEngine,
+    FastW4BatchedDecodeRunner,
+)
 
 __all__ = [
     "ROLE_RETRIEVAL_FP16",
@@ -126,4 +138,12 @@ __all__ = [
     "build_or_load_inkling_artifacts",
     "is_inkling_model_path",
     "load_inkling_model_and_tokenizer",
+    "StoikovStaticArenaCache",
+    "FullModelCUDAGraphRunner",
+    "ContinuousBatchedRunner",
+    "W4Linear",
+    "pack_w4a16",
+    "FastW4TransformerEngine",
+    "FastW4SpeculativeEngine",
+    "FastW4BatchedDecodeRunner",
 ]
