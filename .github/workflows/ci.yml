@@ -2,9 +2,9 @@ name: StoikovKV Industry Verification CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   workflow_dispatch:
 
 jobs:
@@ -22,7 +22,7 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install -e ".[server,dev]"
       - name: Ruff static analysis
-        run: ruff check --select E,F,W,B --ignore E501 src/stoikov_kv/eka_engine.py src/stoikov_kv/event_bus.py src/stoikov_kv/kv_transport.py src/stoikov_kv/cluster_router.py server/routes/router.py tests/test_industry_verification.py tests/test_event_bus.py tests/test_grafana_prometheus_otel.py tests/test_distributed_apache_grade.py tests/test_cluster_hikvp_vllm.py
+        run: ruff check --select E,F,W,B --ignore E501 src/stoikov_kv/eka_engine.py src/stoikov_kv/event_bus.py src/stoikov_kv/kv_transport.py src/stoikov_kv/cluster_router.py src/stoikov_kv/async_layer_streamer.py src/stoikov_kv/server.py server/routes/router.py tests/test_industry_verification.py tests/test_event_bus.py tests/test_grafana_prometheus_otel.py tests/test_distributed_apache_grade.py tests/test_cluster_hikvp_vllm.py tests/test_async_layer_streamer.py
       - name: Security audit invariants & tests
         run: bash loops/security_audit_loop.sh
       - name: Unit, Property-Fuzz & Branch Coverage Gate
@@ -35,6 +35,7 @@ jobs:
             tests/test_cache_and_speculative.py \
             tests/test_event_bus.py \
             tests/test_security_hardening.py \
+            tests/test_async_layer_streamer.py \
             --cov=stoikov_kv --cov-branch --cov-report=term-missing -v
       - name: Semantic Mutation Testing
         run: PYTHONPATH=src:. python loops/mutation_test_loop.py

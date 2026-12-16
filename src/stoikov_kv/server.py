@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import torch
@@ -29,6 +30,14 @@ from ._security import (
 )
 from .cache import StoikovKVCache, load_or_create_artifacts
 from .calibration import load_model_and_tokenizer
+from .event_bus import (
+    HardwareProbe,
+    LocalWALBroker,
+    NonBlockingEventProducer,
+    TOPIC_REQUESTS,
+    build_otel_cluster_snapshot,
+    export_prometheus_metrics,
+)
 from .matryoshka_spec import matryoshka_speculative_generate
 
 logger = logging.getLogger(__name__)
@@ -110,6 +119,7 @@ class StoikovInferenceEngine:
         api_key: Optional[str] = None,
         max_new_tokens_limit: int = MAX_ALLOWED_NEW_TOKENS,
         max_prompt_chars: int = MAX_PROMPT_CHARS,
+        enable_fast_w4: Optional[bool] = None,
     ) -> None:
         if str(default_policy_mode) not in _ALLOWED_POLICIES:
             raise ValueError(f"Unsupported default_policy_mode: {default_policy_mode!r}")
@@ -138,6 +148,31 @@ class StoikovInferenceEngine:
         )
         self._gpu_lock = threading.Lock()
         self.last_telemetry: Dict[str, Any] = {}
+        wal_root = Path(
+            os.environ.get("STOIKOV_WAL_DIR")
+            or (Path(__file__).resolve().parents[2] / "run" / "live_wal")
+        )
+        self._wal_broker = LocalWALBroker(wal_root, num_partitions=4)
+        self._hw_probe = HardwareProbe(refresh_interval_s=2.0)
+        self._event_producer = NonBlockingEventProducer(
+            broker=self._wal_broker,
+            hardware_probe=self._hw_probe,
+            start_background=True,
+        )
+        self._fast_w4_engine: Any = None
+        want_w4 = (
+            bool(enable_fast_w4)
+            if enable_fast_w4 is not None
+            else os.environ.get("STOIKOV_FAST_W4", "0").strip() in ("1", "true", "yes")
+        )
+        if want_w4 and torch.cuda.is_available():
+            cfg = getattr(model, "config", None)
+            mtype = str(getattr(cfg, "model_type", "")).lower()
+            if mtype in ("qwen2", "llama", "mistral"):
+                from .fast_w4_engine import FastW4TransformerEngine
+
+                self._fast_w4_engine = FastW4TransformerEngine(model, device="cuda")
+                self._fast_w4_engine.capture()
 
     @classmethod
     def from_pretrained(
@@ -219,6 +254,28 @@ class StoikovInferenceEngine:
             raise ValueError(f"Invalid policy_mode {mode!r}; allowed: {sorted(_ALLOWED_POLICIES)}.")
 
         with self._gpu_lock:
+            if self._fast_w4_engine is not None and temperature == 0.0:
+                enc = self.tokenizer(clean_prompt, return_tensors="pt")
+                ids_in = enc["input_ids"] if isinstance(enc, dict) else enc.input_ids
+                gen_ids, w4_stats = self._fast_w4_engine.generate(ids_in, max_new_tokens=max_new_tokens)
+                text = str(self.tokenizer.decode(gen_ids, skip_special_tokens=True))
+                self.last_telemetry = {
+                    "engine": "fast_w4_triton_cudagraph",
+                    "policy_mode": mode,
+                    "tokens_per_sec": w4_stats["decode_tok_s"],
+                    "prefill_tok_s": w4_stats["prefill_tok_s"],
+                    "effective_bw_gb_s": w4_stats["effective_bw_gb_s"],
+                    "peak_vram_gib": w4_stats["peak_vram_gib"],
+                }
+                return {
+                    "text": text,
+                    "prompt_tokens": int(w4_stats["prompt_len"]),
+                    "completion_tokens": len(gen_ids),
+                    "tokens_per_sec": float(w4_stats["decode_tok_s"]),
+                    "acceptance_rate": 1.0,
+                    "telemetry": self.last_telemetry,
+                }
+
             cache = StoikovKVCache(
                 model=self.model,
                 artifacts=self.artifacts,
@@ -288,6 +345,30 @@ class StoikovInferenceEngine:
             telemetry["tokens_per_sec"] = tokens_per_sec
             self.last_telemetry = dict(telemetry)
 
+            wall_s = max(time.perf_counter() - t0, 1e-6)
+            mean_itl_ms = (1000.0 / max(tokens_per_sec, 1e-6)) if completion_tokens > 0 else 0.0
+            ttft_ms = min(wall_s * 1000.0, mean_itl_ms * 1.5) if completion_tokens > 1 else wall_s * 1000.0
+            try:
+                self._event_producer.emit_nowait(
+                    topic=TOPIC_REQUESTS,
+                    engine=f"stoikov-kv-{mode}",
+                    model_id=self.model_id,
+                    payload={
+                        "prompt_tokens": prompt_tokens,
+                        "output_tokens": completion_tokens,
+                        "wall_s": round(wall_s, 4),
+                        "ttft_ms": round(ttft_ms, 2),
+                        "mean_itl_ms": round(mean_itl_ms, 2),
+                        "tokens_per_sec": round(tokens_per_sec, 3),
+                        "kv_savings_pct": round(float(telemetry.get("memory_savings_pct", 0.0)), 3),
+                        "acceptance_rate": round(acceptance_rate, 4),
+                        "policy_mode": mode,
+                        "speculative": use_spec,
+                    },
+                )
+            except Exception:
+                pass
+
         return {
             "text": text,
             "prompt_tokens": prompt_tokens,
@@ -350,6 +431,14 @@ class StoikovInferenceEngine:
 
         if m == "GET" and p == "/v1/telemetry":
             return 200, {"object": "stoikov.telemetry", "data": dict(self.last_telemetry)}
+
+        if m == "GET" and p == "/api/v1/otel/cluster":
+            self._event_producer.flush()
+            snap = build_otel_cluster_snapshot(
+                broker=self._wal_broker,
+                local_probe=self._hw_probe,
+            )
+            return 200, snap
 
         try:
             if m == "POST" and p == "/v1/completions":
@@ -439,7 +528,7 @@ class StoikovInferenceEngine:
                     },
                     "stoikov_telemetry": gen["telemetry"],
                 }
-        except (ValueError, TypeError) as exc:
+        except ValueError as exc:
             return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}
         except Exception:
             logger.exception("Unhandled inference failure in StoikovInferenceEngine")
@@ -470,8 +559,11 @@ def create_http_server(
                 return False
             origin = self.headers.get("Origin")
             if is_post and origin:
-                orig_l = origin.strip().lower()
-                if not (orig_l.startswith("http://localhost:") or orig_l.startswith("http://127.0.0.1:") or orig_l in ("http://localhost", "http://127.0.0.1")):
+                from urllib.parse import urlparse
+
+                parsed_orig = urlparse(origin.strip())
+                orig_host = (parsed_orig.hostname or "").lower()
+                if parsed_orig.scheme not in ("http", "https") or orig_host not in ("localhost", "127.0.0.1", "::1"):
                     self._send_json(403, {"error": {"message": "Cross-origin POST rejected.", "type": "permission_error"}})
                     return False
             return True
@@ -491,6 +583,15 @@ def create_http_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_text(self, status: int, content: str, content_type: str = "text/plain; charset=utf-8") -> None:
+            raw = content.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self._write_security_headers()
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self) -> None:
             if len(self.path) > 4096:
                 self._send_json(414, {"error": {"message": "URI too long.", "type": "invalid_request_error"}})
@@ -501,6 +602,25 @@ def create_http_server(
                 self._send_json(429, {"error": {"message": "Server busy; retry shortly.", "type": "rate_limit_error"}})
                 return
             try:
+                clean_route = self.path.split("?")[0].rstrip("/") or "/"
+                if clean_route in ("/api/v1/otel/metrics", "/metrics"):
+                    if not engine._check_auth(self.headers):
+                        self._send_json(
+                            401,
+                            {"error": {"message": "Unauthorized: valid Bearer API key required.", "type": "authentication_error"}},
+                        )
+                        return
+                    engine._event_producer.flush()
+                    snap = build_otel_cluster_snapshot(
+                        broker=engine._wal_broker,
+                        local_probe=engine._hw_probe,
+                    )
+                    self._send_text(
+                        200,
+                        export_prometheus_metrics(snap),
+                        content_type="text/plain; version=0.0.4; charset=utf-8",
+                    )
+                    return
                 status, payload = engine.handle_request("GET", self.path, headers=self.headers)
                 self._send_json(status, payload)
             finally:
