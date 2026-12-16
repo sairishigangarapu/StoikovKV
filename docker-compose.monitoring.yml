@@ -1,0 +1,28 @@
+# Live-host Prometheus + Grafana monitoring for StoikovKV running on 100.74.10.68:8000
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    network_mode: host
+    volumes:
+      - ./deploy/prometheus-live.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus-alerts.yml:/mnt/storage/Projects/HashCode/deploy/prometheus-alerts.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.listen-address=0.0.0.0:9090
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    network_mode: host
+    environment:
+      GF_SECURITY_ADMIN_USER: "admin"
+      GF_SECURITY_ADMIN_PASSWORD: "${GF_ADMIN_PASSWORD:-stoikov-admin}"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_SERVER_HTTP_PORT: "3000"
+    volumes:
+      - ./deploy/grafana-datasources-live.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./deploy/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/stoikov.yml:ro
+      - ./deploy/grafana-alerting.yml:/etc/grafana/provisioning/alerting/stoikov-alerts.yml:ro
+      - ./deploy/grafana-dashboard.json:/var/lib/grafana/dashboards/stoikov-kv.json:ro
+    depends_on:
+      - prometheus

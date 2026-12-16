@@ -49,5 +49,6 @@ conference-latex-template*
 .env
 logs/
 run/
+.monitoring/
 .commandcode/
 Inference/
